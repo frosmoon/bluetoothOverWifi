@@ -99,12 +99,11 @@ VOID VirtualBthEvtIoDeviceControl(
             status = WdfRequestRetrieveOutputBuffer(Request, sizeof(BTHX_CAPABILITIES), (PVOID*)&caps, NULL);
             if (NT_SUCCESS(status)) {
                 RtlZeroMemory(caps, sizeof(BTHX_CAPABILITIES));
-                caps->MaxAclTransferInSize  = 1024;
-                caps->MaxAclTransferOutSize = 1024;
-                caps->MaxEventSize          = 260;
-                caps->MaxScoChannels        = 0;
-                caps->IsDeviceIdleCapable   = FALSE;
-                caps->ScoSupport            = ScoSupportNone;
+                caps->MaxAclTransferInSize = 1024;
+                caps->TransportType        = 1; // Primary BR/EDR controller
+                caps->MaxScoChannels       = 0;
+                caps->IsDeviceIdleCapable  = FALSE;
+                caps->ScoSupport           = ScoSupportNone;
                 bytesReturned = sizeof(BTHX_CAPABILITIES);
             }
             break;
@@ -183,6 +182,8 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     NTSTATUS status;
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device;
+    UNICODE_STRING ntDevName;
+    UNICODE_STRING dosSymLink;
 
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BLUETOOTH);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
@@ -206,8 +207,8 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     status = WdfIoQueueCreate(device, &manualCfg, WDF_NO_OBJECT_ATTRIBUTES, &devCtx->BridgeReadQueue);
     if (!NT_SUCCESS(status)) return status;
 
-    DECLARE_CONST_UNICODE_STRING(ntDevName, L"\\Device\\VirtualBthBridge");
-    DECLARE_CONST_UNICODE_STRING(dosSymLink, L"\\DosDevices\\VirtualBthBridge");
+    RtlInitUnicodeString(&ntDevName, L"\\Device\\VirtualBthBridge");
+    RtlInitUnicodeString(&dosSymLink, L"\\DosDevices\\VirtualBthBridge");
 
     PWDFDEVICE_INIT ctrlInit = WdfControlDeviceInitAllocate(Driver, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
     if (ctrlInit) {

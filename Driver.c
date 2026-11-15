@@ -100,7 +100,7 @@ VOID VirtualBthEvtIoDeviceControl(
             if (NT_SUCCESS(status)) {
                 RtlZeroMemory(caps, sizeof(BTHX_CAPABILITIES));
                 caps->MaxAclTransferInSize = 1024;
-                caps->TransportType        = 1; // Primary BR/EDR controller
+  //              caps->TransportType        = 1; // Primary BR/EDR controller
                 caps->MaxScoChannels       = 0;
                 caps->IsDeviceIdleCapable  = FALSE;
                 caps->ScoSupport           = ScoSupportNone;

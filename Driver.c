@@ -111,16 +111,20 @@ VOID VirtualBthEvtIoDeviceControl(
 
         case IOCTL_BTHX_WRITE_HCI: {
             PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
+            size_t inSize = 0;
             status = WdfRequestRetrieveInputBuffer(
                 Request,
                 FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data),
                 (PVOID*)&inCtx,
-                NULL
+                &inSize
             );
             if (NT_SUCCESS(status)) {
-                ForwardPacketToReader(devCtx->BridgeReadQueue, inCtx->Type, inCtx->Data, inCtx->DataLen);
-                bytesReturned = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + inCtx->DataLen;
-                status = STATUS_SUCCESS;
+                if (inCtx->DataLen > inSize - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data)) {
+                    status = STATUS_BUFFER_TOO_SMALL;
+                } else {
+                    status = ForwardPacketToReader(devCtx->BridgeReadQueue, inCtx->Type, inCtx->Data, inCtx->DataLen);
+                    if (NT_SUCCESS(status)) bytesReturned = FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data) + inCtx->DataLen;
+                }
             }
             break;
         }
@@ -163,15 +167,19 @@ VOID BridgeEvtIoDeviceControl(
         }
     } else if (IoControlCode == IOCTL_VBTH_BRIDGE_WRITE) {
         PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
+        size_t inSize = 0;
         status = WdfRequestRetrieveInputBuffer(
             Request,
             FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data),
             (PVOID*)&inCtx,
-            NULL
+            &inSize
         );
         if (NT_SUCCESS(status)) {
-            ForwardPacketToReader(devCtx->BthReadQueue, inCtx->Type, inCtx->Data, inCtx->DataLen);
-            status = STATUS_SUCCESS;
+            if (inCtx->DataLen > inSize - FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data)) {
+                status = STATUS_BUFFER_TOO_SMALL;
+            } else {
+                status = ForwardPacketToReader(devCtx->BthReadQueue, inCtx->Type, inCtx->Data, inCtx->DataLen);
+            }
         }
     }
 

@@ -8,45 +8,45 @@ CatalogFile = VirtualBth.cat
 PnpLockdown = 1
 
 [DestinationDirs]
-DefaultDestDir = 13
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+VirtualBth.sys = 1
 
 [Manufacturer]
 %ManufacturerName% = Standard,NTamd64
 
 [Standard.NTamd64]
-%DeviceDesc% = VirtualBth_Install, Root\VirtualBth
+%DeviceDesc% = VirtualBth_Device, Root\VirtualBth
 
-[VirtualBth_Install.NT]
+[VirtualBth_Device.NT]
 CopyFiles = Drivers_Dir
-Include   = bth.inf
-Needs     = BTHPORT.NT
 
 [Drivers_Dir]
 VirtualBth.sys
 
-[VirtualBth_Install.NT.HW]
-Include = bth.inf
-Needs   = BTHPORT.NT.HW
-
-[VirtualBth_Install.NT.Services]
-AddService = VirtualBth, 0x00000002, VirtualBth_Service_Inst
-Include    = bth.inf
-Needs      = BTHPORT.NT.Services
+[VirtualBth_Device.NT.Services]
+AddService = VirtualBth, %SPSVCINST_ASSOCSERVICE%, VirtualBth_Service_Inst
 
 [VirtualBth_Service_Inst]
 DisplayName    = %ServiceDesc%
-ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
-StartType      = 3 ; SERVICE_DEMAND_START
-ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
-ServiceBinary  = %13%\VirtualBth.sys
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\VirtualBth.sys
 
-[VirtualBth_Install.NT.Wdf]
+[VirtualBth_Device.NT.Wdf]
 KmdfService = VirtualBth, VirtualBth_wdfsect
 
 [VirtualBth_wdfsect]
 KmdfLibraryVersion = 1.33
 
 [Strings]
-ManufacturerName = "CustomBluetooth"
-DeviceDesc       = "Virtual Wi-Fi Bluetooth Transport Adapter"
-ServiceDesc      = "Virtual Bluetooth BTHX Transport Service"
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "VirtualBth"
+DiskName               = "VirtualBth Installation Disk"
+DeviceDesc             = "Virtual Wi-Fi Bluetooth Transport Adapter"
+ServiceDesc            = "VirtualBth KMDF Transport Service"

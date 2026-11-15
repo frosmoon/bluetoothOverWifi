@@ -1,32 +1,37 @@
 #include <ntddk.h>
+#include <wdmsec.h>
 #include <wdf.h>
 #include <bthdef.h>
 #include <bthxddi.h>
 
-// Secondary Control Device IOCTLs for the User-Mode Wi-Fi Bridge
 #define FILE_DEVICE_VBTH 0x8000
 #define IOCTL_VBTH_BRIDGE_READ  CTL_CODE(FILE_DEVICE_VBTH, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VBTH_BRIDGE_WRITE CTL_CODE(FILE_DEVICE_VBTH, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 typedef struct _DEVICE_CONTEXT {
-    WDFQUEUE BthReadQueue;     // Pended IRPs from BTHPORT waiting for HCI Events / ACL IN
-    WDFQUEUE BridgeReadQueue;  // Pended IRPs from Python bridge waiting for HCI Commands / ACL OUT
+    WDFQUEUE BthReadQueue;
+    WDFQUEUE BridgeReadQueue;
     BTHX_VERSION Version;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
+
+typedef struct _CONTROL_DEVICE_CONTEXT {
+    PDEVICE_CONTEXT MainDevCtx;
+} CONTROL_DEVICE_CONTEXT, *PCONTROL_DEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(CONTROL_DEVICE_CONTEXT, GetControlDeviceContext)
 
 DRIVER_INITIALIZE DriverEntry;
 EVT_WDF_DRIVER_DEVICE_ADD VirtualBthEvtDeviceAdd;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL VirtualBthEvtIoDeviceControl;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BridgeEvtIoDeviceControl;
 
-// Helper: Match a pended reader request with an incoming packet
 NTSTATUS ForwardPacketToReader(WDFQUEUE ReaderQueue, UCHAR PacketType, PUCHAR Payload, ULONG PayloadLen) {
     WDFREQUEST readReq;
     NTSTATUS status = WdfIoQueueRetrieveNextRequest(ReaderQueue, &readReq);
     if (!NT_SUCCESS(status)) {
-        return status; // No reader waiting right now (STATUS_NO_MORE_ENTRIES)
+        return status;
     }
 
     PBTHX_HCI_READ_WRITE_CONTEXT outCtx = NULL;
@@ -53,7 +58,6 @@ NTSTATUS ForwardPacketToReader(WDFQUEUE ReaderQueue, UCHAR PacketType, PUCHAR Pa
     return status;
 }
 
-// Handles BTHX IOCTLs from Microsoft's BTHPORT.SYS
 VOID VirtualBthEvtIoDeviceControl(
     WDFQUEUE Queue,
     WDFREQUEST Request,
@@ -107,7 +111,6 @@ VOID VirtualBthEvtIoDeviceControl(
         }
 
         case IOCTL_BTHX_WRITE_HCI: {
-            // BTHPORT sending HCI Command (0x01) or ACL Data (0x02) -> Forward to User-Mode Bridge
             PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
             status = WdfRequestRetrieveInputBuffer(
                 Request,
@@ -124,10 +127,9 @@ VOID VirtualBthEvtIoDeviceControl(
         }
 
         case IOCTL_BTHX_READ_HCI: {
-            // BTHPORT asking for incoming HCI Event (0x04) or ACL Data (0x02) -> Pend request
             status = WdfRequestForwardToIoQueue(Request, devCtx->BthReadQueue);
             if (NT_SUCCESS(status)) {
-                return; // Completed asynchronously when Android sends data
+                return;
             }
             break;
         }
@@ -140,7 +142,6 @@ VOID VirtualBthEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
-// Handles Control Device IOCTLs from User-Mode Wi-Fi Bridge (\\.\VirtualBthBridge)
 VOID BridgeEvtIoDeviceControl(
     WDFQUEUE Queue,
     WDFREQUEST Request,
@@ -152,17 +153,16 @@ VOID BridgeEvtIoDeviceControl(
     UNREFERENCED_PARAMETER(InputBufferLength);
 
     WDFDEVICE ctrlDevice = WdfIoQueueGetDevice(Queue);
-    PDEVICE_CONTEXT devCtx = *(PDEVICE_CONTEXT*)WdfObjectGetTypedContext(ctrlDevice, DEVICE_CONTEXT);
+    PCONTROL_DEVICE_CONTEXT ctrlCtx = GetControlDeviceContext(ctrlDevice);
+    PDEVICE_CONTEXT devCtx = ctrlCtx->MainDevCtx;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
     if (IoControlCode == IOCTL_VBTH_BRIDGE_READ) {
-        // User-mode bridge waiting for outgoing HCI Commands from Windows
         status = WdfRequestForwardToIoQueue(Request, devCtx->BridgeReadQueue);
         if (NT_SUCCESS(status)) {
             return;
         }
     } else if (IoControlCode == IOCTL_VBTH_BRIDGE_WRITE) {
-        // User-mode bridge injecting incoming HCI Events / ACL Data from Android -> BTHPORT
         PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
         status = WdfRequestRetrieveInputBuffer(
             Request,
@@ -184,7 +184,6 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     WDF_OBJECT_ATTRIBUTES attrs;
     WDFDEVICE device;
 
-    // 1. Create the PnP Bluetooth FDO (binds to BTHPORT.SYS)
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BLUETOOTH);
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
 
@@ -193,14 +192,12 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
 
     PDEVICE_CONTEXT devCtx = GetDeviceContext(device);
 
-    // Default IOCTL queue for BTHPORT.SYS
     WDF_IO_QUEUE_CONFIG queueCfg;
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
     queueCfg.EvtIoDeviceControl = VirtualBthEvtIoDeviceControl;
     status = WdfIoQueueCreate(device, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     if (!NT_SUCCESS(status)) return status;
 
-    // Manual queues for pended reads
     WDF_IO_QUEUE_CONFIG manualCfg;
     WDF_IO_QUEUE_CONFIG_INIT(&manualCfg, WdfIoQueueDispatchManual);
     status = WdfIoQueueCreate(device, &manualCfg, WDF_NO_OBJECT_ATTRIBUTES, &devCtx->BthReadQueue);
@@ -209,7 +206,6 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     status = WdfIoQueueCreate(device, &manualCfg, WDF_NO_OBJECT_ATTRIBUTES, &devCtx->BridgeReadQueue);
     if (!NT_SUCCESS(status)) return status;
 
-    // 2. Create a Sideband Control Device (\\.\VirtualBthBridge) for User-Mode Wi-Fi access
     DECLARE_CONST_UNICODE_STRING(ntDevName, L"\\Device\\VirtualBthBridge");
     DECLARE_CONST_UNICODE_STRING(dosSymLink, L"\\DosDevices\\VirtualBthBridge");
 
@@ -217,11 +213,12 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit) {
     if (ctrlInit) {
         WdfDeviceInitAssignName(ctrlInit, &ntDevName);
         WDF_OBJECT_ATTRIBUTES ctrlAttrs;
-        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&ctrlAttrs, PDEVICE_CONTEXT);
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&ctrlAttrs, CONTROL_DEVICE_CONTEXT);
 
         WDFDEVICE ctrlDevice;
         if (NT_SUCCESS(WdfDeviceCreate(&ctrlInit, &ctrlAttrs, &ctrlDevice))) {
-            *(PDEVICE_CONTEXT*)WdfObjectGetTypedContext(ctrlDevice, DEVICE_CONTEXT) = devCtx;
+            PCONTROL_DEVICE_CONTEXT ctrlCtx = GetControlDeviceContext(ctrlDevice);
+            ctrlCtx->MainDevCtx = devCtx;
             WdfDeviceCreateSymbolicLink(ctrlDevice, &dosSymLink);
 
             WDF_IO_QUEUE_CONFIG ctrlQueueCfg;

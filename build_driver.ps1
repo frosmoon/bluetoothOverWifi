@@ -1,5 +1,7 @@
 # Builds VirtualBth.sys with plain cl/link (no WDK Visual Studio integration needed),
 # generates the catalog, signs with a test cert. Output: .\pkg\
+param([string]$KmdfVersion = "1.33")
+
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -14,7 +16,11 @@ $ver = Get-ChildItem "$kits\Include" -Directory |
     Where-Object { Test-Path "$($_.FullName)\km\ntddk.h" } |
     Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
 if (-not $ver) { throw "WDK headers (km\ntddk.h) not found under $kits\Include. Install the WDK." }
-$kmdf = Get-ChildItem "$kits\Include\wdf\kmdf" -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
+$kmdf = $KmdfVersion
+if (-not (Test-Path "$kits\Include\wdf\kmdf\$kmdf")) {
+    $kmdf = Get-ChildItem "$kits\Include\wdf\kmdf" -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
+    Write-Host "KMDF $KmdfVersion not found, using $kmdf" -ForegroundColor Yellow
+}
 $kmdfMajor, $kmdfMinor = $kmdf.Split('.')
 Write-Host "WDK $ver, KMDF $kmdf"
 
@@ -48,7 +54,7 @@ Run link.exe @(
     "/nologo","/OUT:$pkg\VirtualBth.sys","/MACHINE:X64","/DRIVER","/SUBSYSTEM:NATIVE","/ENTRY:FxDriverEntry",
     "/NODEFAULTLIB","/RELEASE","/DEBUG","/PDB:$obj\VirtualBth.pdb",
     "/LIBPATH:$kits\Lib\$ver\km\x64","/LIBPATH:$kits\Lib\wdf\kmdf\x64\$kmdf",
-    "$obj\Driver.obj","ntoskrnl.lib","hal.lib","wdfldr.lib","wdfdriverentry.lib","BufferOverflowFastFailK.lib","wmilib.lib")
+    "$obj\Driver.obj","ntoskrnl.lib","hal.lib","wdfldr.lib","wdfdriverentry.lib","BufferOverflowFastFailK.lib","wmilib.lib","wdmsec.lib")
 
 # --- package ---
 Copy-Item .\VirtualBth.inf $pkg\

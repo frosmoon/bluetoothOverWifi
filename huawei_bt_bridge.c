@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 typedef enum {
   BT_VND_OP_POWER_CTRL,
@@ -57,6 +58,9 @@ static int uart_fd = -1;
 static volatile int net_fd = -1;
 static volatile int fw_failed = 0;
 
+void log_info(const char *msg) { fprintf(stdout, "[+] %s\n", msg); }
+void log_err(const char *msg) { fprintf(stderr, "[-] %s: %s\n", msg, strerror(errno)); }
+
 static void on_fwcfg(bt_vendor_op_result_t res) {
   printf("[+] Broadcom firmware patch complete (status=%d)\n", res);
   if (res != BT_VND_OP_RESULT_SUCCESS)
@@ -85,8 +89,6 @@ static int read_exact_fd(int fd, uint8_t *buf, int len, int timeout_ms) {
   return got;
 }
 
-// Synchronous H4 command/event exchange used exclusively during
-// BT_VND_OP_FW_CFG
 static uint8_t vnd_xmit(uint16_t opcode, void *p_buf, void (*p_cback)(void *)) {
   (void)opcode;
   uint8_t *hdr = (uint8_t *)p_buf;
@@ -97,7 +99,7 @@ static uint8_t vnd_xmit(uint16_t opcode, void *p_buf, void (*p_cback)(void *)) {
   uint8_t *payload = hdr + 8 + offset;
 
   uint8_t pkt[300];
-  pkt[0] = 0x01; // H4 HCI Command
+  pkt[0] = 0x01;
   memcpy(pkt + 1, payload, len);
   int sent = 0;
   while (sent < (int)len + 1) {
@@ -109,7 +111,6 @@ static uint8_t vnd_xmit(uint16_t opcode, void *p_buf, void (*p_cback)(void *)) {
     sent += n;
   }
 
-  // Read H4 Event header: [0x04][evt_code][param_len]
   uint8_t evt_hdr[3];
   if (read_exact_fd(uart_fd, evt_hdr, 3, 2000) != 3 || evt_hdr[0] != 0x04) {
     fprintf(stderr, "[-] Timeout waiting for HCI event on opcode 0x%04X\n",
@@ -188,9 +189,6 @@ int main(int argc, char **argv) {
       printf("[+] Loaded vendor library: %s\n", paths[i]);
       break;
     }
-    const char *err = dlerror();
-    fprintf(stderr, "[-] dlopen %s: %s\n", paths[i],
-            err ? err : "unknown error");
   }
   if (!lib)
     return 1;
@@ -198,8 +196,6 @@ int main(int argc, char **argv) {
   bt_vendor_interface_t *vnd =
       (bt_vendor_interface_t *)dlsym(lib, "BLUETOOTH_VENDOR_LIB_INTERFACE");
   if (!vnd) {
-    fprintf(stderr, "[-] dlsym BLUETOOTH_VENDOR_LIB_INTERFACE: %s\n",
-            dlerror());
     return 1;
   }
 
@@ -214,67 +210,55 @@ int main(int argc, char **argv) {
 
   uint8_t bdaddr[6] = {0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
   if (vnd->init(&cbs, bdaddr) != 0) {
-    fprintf(stderr, "[-] vendor init failed\n");
     return 1;
   }
 
-  // Explicit OFF -> ON cold-resets BCM4345C0 back to 115200 baud
   int pwr_off = BT_VND_PWR_OFF;
   int pwr_on = BT_VND_PWR_ON;
-  if (vnd->op(BT_VND_OP_POWER_CTRL, &pwr_off) != 0) {
-    fprintf(stderr, "[-] POWER_CTRL OFF failed\n");
-    return 1;
-  }
+  vnd->op(BT_VND_OP_POWER_CTRL, &pwr_off);
   usleep(200000);
-  if (vnd->op(BT_VND_OP_POWER_CTRL, &pwr_on) != 0) {
-    fprintf(stderr, "[-] POWER_CTRL ON failed\n");
-    return 1;
-  }
+  vnd->op(BT_VND_OP_POWER_CTRL, &pwr_on);
   usleep(200000);
 
   int fd_array[4] = {-1};
   int opened = vnd->op(BT_VND_OP_USERIAL_OPEN, fd_array);
   uart_fd = fd_array[0];
   if (opened <= 0 || uart_fd < 0) {
-    fprintf(stderr, "[-] USERIAL_OPEN failed\n");
     return 1;
   }
-  printf("[+] Opened /dev/ttyAMA4 (fd=%d)\n", uart_fd);
 
-  printf("[*] Uploading Broadcom firmware patch...\n");
   vnd->op(BT_VND_OP_FW_CFG, NULL);
   for (int i = 0; i < 6000 && !fw_done; ++i)
     usleep(10000);
   if (!fw_done || fw_failed) {
-    fprintf(stderr, "[-] FW_CFG failed or timed out\n");
     return 1;
   }
 
   struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons(win_port)};
-  if (inet_pton(AF_INET, win_ip, &dst.sin_addr) != 1) {
-    fprintf(stderr, "[-] Invalid Windows IPv4 address\n");
-    return 1;
-  }
+  inet_pton(AF_INET, win_ip, &dst.sin_addr);
+
   for (;;) {
     net_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (net_fd < 0) {
-      perror("socket");
+      log_err("socket");
       sleep(2);
       continue;
     }
+    int opt = 1;
+    setsockopt(net_fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+
     if (connect(net_fd, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
-      perror("[-] TCP connect; retrying in 2 seconds");
+      log_err("TCP connect; retrying in 2 seconds");
       close(net_fd);
       net_fd = -1;
       sleep(2);
       continue;
     }
-    printf("[+] Connected to Windows host %s:%d\n", win_ip, win_port);
-    // UART forwarding begins only after FW_CFG and restarts after each TCP
-    // reconnect.
+    log_info("Connected to Windows host");
+
     pthread_t tid;
     if (pthread_create(&tid, NULL, uart_to_tcp, NULL) != 0) {
-      perror("pthread_create");
+      log_err("pthread_create");
       close(net_fd);
       return 1;
     }
@@ -298,7 +282,7 @@ int main(int argc, char **argv) {
     shutdown(old_fd, SHUT_RDWR);
     close(old_fd);
     pthread_join(tid, NULL);
-    fprintf(stderr, "[-] TCP disconnected; reconnecting in 2 seconds\n");
+    log_info("TCP disconnected; reconnecting in 2 seconds");
     sleep(2);
   }
 }

@@ -36,6 +36,8 @@ kernel32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.L
                                      ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
 kernel32.CloseHandle.restype = wintypes.BOOL
 kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CancelIoEx.restype = wintypes.BOOL
+kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
 
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
@@ -101,7 +103,12 @@ def win_to_phone(h_read, conn, stop_event):
         while not stop_event.is_set():
             try:
                 # This IOCTL blocks in the driver until a packet is available
-                raw = ioctl(h_read, IOCTL_VBTH_BRIDGE_READ)
+                try:
+                    raw = ioctl(h_read, IOCTL_VBTH_BRIDGE_READ)
+                except Exception as e:
+                    if not stop_event.is_set():
+                        logger.error("Driver read failed: %s", e)
+                    break
                 if len(raw) < 5:
                     continue
 
@@ -109,7 +116,12 @@ def win_to_phone(h_read, conn, stop_event):
                 payload = raw[5:5 + data_len]
 
                 # Send H4 packet: [type][payload]
-                conn.sendall(bytes((pkt_type,)) + payload)
+                try:
+                    conn.sendall(bytes((pkt_type,)) + payload)
+                except Exception as e:
+                    if not stop_event.is_set():
+                        logger.error("Phone socket send failed: %s", e)
+                    break
             except Exception as e:
                 if not stop_event.is_set():
                     logger.error(f"Error in win_to_phone: {e}")
@@ -183,13 +195,20 @@ def main():
                 pass
 
             logger.info("Connection lost. Cleaning up...")
+            # win_to_phone may be blocked in synchronous DeviceIoControl on
+            # the driver's manual read queue. Cancel it before reusing h_read
+            # for the next phone connection.
+            if not kernel32.CancelIoEx(h_read, None):
+                cancel_error = ctypes.get_last_error()
+                if cancel_error not in (0, 1168):  # no pending request
+                    logger.debug("CancelIoEx returned WinError %d", cancel_error)
             try:
                 conn.shutdown(socket.SHUT_RDWR)
             except Exception:
                 pass
             conn.close()
-            t1.join(0.1)
-            t2.join(0.1)
+            t1.join()
+            t2.join()
             logger.info("Ready for next connection.")
 
     except KeyboardInterrupt:

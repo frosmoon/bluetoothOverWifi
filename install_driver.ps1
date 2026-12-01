@@ -30,7 +30,7 @@ $Source = @"
 using System;
 using System.Runtime.InteropServices;
 
-public class VBthSetupApi {
+public class VBthSetupApi2 {
     [StructLayout(LayoutKind.Sequential)]
     public struct SP_DEVINFO_DATA {
         public int cbSize;
@@ -57,6 +57,14 @@ public class VBthSetupApi {
     [DllImport("newdev.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "UpdateDriverForPlugAndPlayDevicesW")]
     public static extern bool UpdateDriverForPlugAndPlayDevices(IntPtr hwndParent, string HardwareId, string FullInfPath, int InstallFlags, out bool RebootRequired);
 
+    // Reads the real Win32 error immediately after the call (PowerShell clobbers it otherwise)
+    public static int UpdateDriver(string hwid, string inf, int flags, out bool reboot) {
+        reboot = false;
+        if (UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hwid, inf, flags, out reboot)) return 0;
+        return Marshal.GetLastWin32Error();
+    }
+
+    public const int DIF_REMOVE            = 0x00000005;
     public const int DICD_GENERATE_ID      = 0x00000001;
     public const int SPDRP_HARDWAREID      = 0x00000001;
     public const int DIF_REGISTERDEVICE    = 0x00000019;
@@ -64,7 +72,7 @@ public class VBthSetupApi {
 }
 "@
 
-if (-not ("VBthSetupApi" -as [type])) { Add-Type -TypeDefinition $Source }
+if (-not ("VBthSetupApi2" -as [type])) { Add-Type -TypeDefinition $Source }
 
 function Get-Win32Err { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
 
@@ -73,38 +81,45 @@ $HardwareId = "Root\VirtualBth"
 
 Write-Host "Creating root-enumerated device '$HardwareId'..."
 
-$DevInfoSet = [VBthSetupApi]::SetupDiCreateDeviceInfoList([ref]$ClassGuid, [IntPtr]::Zero)
+$DevInfoSet = [VBthSetupApi2]::SetupDiCreateDeviceInfoList([ref]$ClassGuid, [IntPtr]::Zero)
 if ($DevInfoSet -eq [IntPtr](-1)) { throw "SetupDiCreateDeviceInfoList failed (err $(Get-Win32Err))" }
 
 try {
-    $DevInfoData = New-Object VBthSetupApi+SP_DEVINFO_DATA
+    $DevInfoData = New-Object VBthSetupApi2+SP_DEVINFO_DATA
     $DevInfoData.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($DevInfoData)
 
-    if (-not [VBthSetupApi]::SetupDiCreateDeviceInfo($DevInfoSet, "VirtualBth", [ref]$ClassGuid, $null, [IntPtr]::Zero, [VBthSetupApi]::DICD_GENERATE_ID, [ref]$DevInfoData)) {
+    if (-not [VBthSetupApi2]::SetupDiCreateDeviceInfo($DevInfoSet, "VirtualBth", [ref]$ClassGuid, $null, [IntPtr]::Zero, [VBthSetupApi2]::DICD_GENERATE_ID, [ref]$DevInfoData)) {
         throw "SetupDiCreateDeviceInfo failed (err $(Get-Win32Err))"
     }
 
     # REG_MULTI_SZ: string + 2 null terminators, UTF-16
     $HwIdBytes = [System.Text.Encoding]::Unicode.GetBytes($HardwareId + "`0`0")
-    if (-not [VBthSetupApi]::SetupDiSetDeviceRegistryProperty($DevInfoSet, [ref]$DevInfoData, [VBthSetupApi]::SPDRP_HARDWAREID, $HwIdBytes, $HwIdBytes.Length)) {
+    if (-not [VBthSetupApi2]::SetupDiSetDeviceRegistryProperty($DevInfoSet, [ref]$DevInfoData, [VBthSetupApi2]::SPDRP_HARDWAREID, $HwIdBytes, $HwIdBytes.Length)) {
         throw "SetupDiSetDeviceRegistryProperty failed (err $(Get-Win32Err))"
     }
 
-    if (-not [VBthSetupApi]::SetupDiCallClassInstaller([VBthSetupApi]::DIF_REGISTERDEVICE, $DevInfoSet, [ref]$DevInfoData)) {
+    if (-not [VBthSetupApi2]::SetupDiCallClassInstaller([VBthSetupApi2]::DIF_REGISTERDEVICE, $DevInfoSet, [ref]$DevInfoData)) {
         throw "SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed (err $(Get-Win32Err))"
     }
 
     Write-Host "Device created. Installing driver from '$FullInfPath'..."
 
     $NeedReboot = $false
-    if (-not [VBthSetupApi]::UpdateDriverForPlugAndPlayDevices([IntPtr]::Zero, $HardwareId, $FullInfPath, [VBthSetupApi]::INSTALLFLAG_FORCE, [ref]$NeedReboot)) {
-        $err = Get-Win32Err
-        throw "UpdateDriverForPlugAndPlayDevices failed with error code: $err. Make sure the driver is signed or testsigning is ON."
+    $rc = [VBthSetupApi2]::UpdateDriver($HardwareId, $FullInfPath, [VBthSetupApi2]::INSTALLFLAG_FORCE, [ref]$NeedReboot)
+    if ($rc -ne 0) {
+        $hex = '0x{0:X8}' -f $rc
+        Write-Host "UpdateDriverForPlugAndPlayDevices failed: error $rc ($hex)" -ForegroundColor Red
+        Write-Host "--- setupapi.dev.log (relevant lines) ---" -ForegroundColor Yellow
+        Get-Content C:\Windows\INF\setupapi.dev.log -Tail 300 -ErrorAction SilentlyContinue |
+            Select-String -Pattern '!!!|E0000|VirtualBth|error|failed' | Select-Object -Last 40 | ForEach-Object { $_.Line }
+        # cleanup: remove the device we registered so we don't leave a ghost
+        [void][VBthSetupApi2]::SetupDiCallClassInstaller([VBthSetupApi2]::DIF_REMOVE, $DevInfoSet, [ref]$DevInfoData)
+        throw "Driver install failed (error $rc / $hex). Device removed."
     }
 
     Write-Host "Driver installed successfully!" -ForegroundColor Green
     if ($NeedReboot) { Write-Host "A reboot may be required." -ForegroundColor Yellow }
 
 } finally {
-    [void][VBthSetupApi]::SetupDiDestroyDeviceInfoList($DevInfoSet)
+    [void][VBthSetupApi2]::SetupDiDestroyDeviceInfoList($DevInfoSet)
 }

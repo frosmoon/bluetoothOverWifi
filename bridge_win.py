@@ -21,19 +21,43 @@ OPEN_EXISTING = 3
 # IOCTLs from Driver.c
 IOCTL_VBTH_BRIDGE_READ = (0x8000 << 16) | (0x801 << 2)
 IOCTL_VBTH_BRIDGE_WRITE = (0x8000 << 16) | (0x802 << 2)
-INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+# Proper 64-bit signatures (without these, handles/errors get truncated/misread)
+kernel32.CreateFileW.restype = wintypes.HANDLE
+kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                 wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                 wintypes.HANDLE]
+kernel32.DeviceIoControl.restype = wintypes.BOOL
+kernel32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                     ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+
+def is_admin():
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
 
 def open_bridge(access):
     handle = kernel32.CreateFileW(DEVICE, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                   None, OPEN_EXISTING, 0, None)
-    if handle == INVALID_HANDLE_VALUE:
+    if handle is None or handle == INVALID_HANDLE_VALUE:
         err = ctypes.get_last_error()
         if err == 2:
             logger.error("Driver device not found. Did you install VirtualBth.inf?")
+        elif err == 5:
+            logger.error("Access denied. Run this bridge from an Administrator PowerShell.")
         raise ctypes.WinError(err)
     return handle
+
 
 def ioctl(handle, code, in_bytes=b"", out_size=4096):
     in_buf = ctypes.create_string_buffer(in_bytes, len(in_bytes)) if in_bytes else None
@@ -45,6 +69,7 @@ def ioctl(handle, code, in_bytes=b"", out_size=4096):
         raise ctypes.WinError(ctypes.get_last_error())
     return out_buf.raw[:returned.value] if out_buf else b""
 
+
 def recv_exact(sock, count):
     data = bytearray()
     while len(data) < count:
@@ -53,6 +78,7 @@ def recv_exact(sock, count):
             raise ConnectionError("Phone disconnected")
         data.extend(part)
     return bytes(data)
+
 
 def win_to_phone(h_read, conn, stop_event):
     logger.info("Started Windows -> Phone thread")
@@ -63,10 +89,10 @@ def win_to_phone(h_read, conn, stop_event):
                 raw = ioctl(h_read, IOCTL_VBTH_BRIDGE_READ)
                 if len(raw) < 5:
                     continue
-                
+
                 data_len, pkt_type = struct.unpack_from("<IB", raw)
                 payload = raw[5:5 + data_len]
-                
+
                 # Send H4 packet: [type][payload]
                 conn.sendall(bytes((pkt_type,)) + payload)
             except Exception as e:
@@ -76,6 +102,7 @@ def win_to_phone(h_read, conn, stop_event):
     finally:
         stop_event.set()
 
+
 def phone_to_win(h_write, conn, stop_event):
     logger.info("Started Phone -> Windows thread")
     try:
@@ -83,20 +110,20 @@ def phone_to_win(h_write, conn, stop_event):
             try:
                 pkt_type = recv_exact(conn, 1)[0]
                 payload = b""
-                
-                if pkt_type == 0x04: # Event
+
+                if pkt_type == 0x04:  # Event
                     hdr = recv_exact(conn, 2)
                     payload = hdr + recv_exact(conn, hdr[1])
-                elif pkt_type == 0x02: # ACL
+                elif pkt_type == 0x02:  # ACL
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])
-                elif pkt_type == 0x01: # Command (unlikely from phone, but for completeness)
+                elif pkt_type == 0x01:  # Command (unlikely from phone, but for completeness)
                     hdr = recv_exact(conn, 3)
                     payload = hdr + recv_exact(conn, hdr[2])
                 else:
                     logger.warning(f"Unknown H4 packet type 0x{pkt_type:02x}")
                     continue
-                
+
                 # Wrap in driver context and send
                 ctx = struct.pack("<IB", len(payload), pkt_type) + payload
                 ioctl(h_write, IOCTL_VBTH_BRIDGE_WRITE, ctx, out_size=0)
@@ -107,7 +134,11 @@ def phone_to_win(h_write, conn, stop_event):
     finally:
         stop_event.set()
 
+
 def main():
+    if not is_admin():
+        logger.warning("Not running as Administrator: opening the driver will probably fail.")
+
     try:
         h_read = open_bridge(GENERIC_READ)
         h_write = open_bridge(GENERIC_WRITE)
@@ -129,17 +160,17 @@ def main():
 
             t1 = threading.Thread(target=win_to_phone, args=(h_read, conn, stop_event), daemon=True)
             t2 = threading.Thread(target=phone_to_win, args=(h_write, conn, stop_event), daemon=True)
-            
+
             t1.start()
             t2.start()
 
             while not stop_event.wait(1):
                 pass
-            
+
             logger.info("Connection lost. Cleaning up...")
             try:
                 conn.shutdown(socket.SHUT_RDWR)
-            except:
+            except Exception:
                 pass
             conn.close()
             t1.join(0.1)
@@ -152,6 +183,7 @@ def main():
         kernel32.CloseHandle(h_read)
         kernel32.CloseHandle(h_write)
         server.close()
+
 
 if __name__ == "__main__":
     main()

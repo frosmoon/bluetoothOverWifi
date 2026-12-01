@@ -11,7 +11,7 @@
     <ProjectGuid>{B7A12E34-5678-49AB-CDEF-1234567890AB}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>VirtualBth</RootNamespace>
-    <WindowsTargetPlatformVersion>10.0.28000.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
     <KmdfVersion>1.33</KmdfVersion>
   </PropertyGroup>
 
@@ -37,8 +37,6 @@
     <TargetName>VirtualBth</TargetName>
     <TargetExt>.sys</TargetExt>
     <GenerateManifest>false</GenerateManifest>
-    <IncludePath>C:\Program Files (x86)\Windows Kits\10\Include\10.0.28000.0\km;C:\Program Files (x86)\Windows Kits\10\Include\10.0.28000.0\km\crt;C:\Program Files (x86)\Windows Kits\10\Include\10.0.28000.0\shared;C:\Program Files (x86)\Windows Kits\10\Include\wdf\kmdf\$(KmdfVersion)</IncludePath>
-    <LibraryPath>C:\Program Files (x86)\Windows Kits\10\Lib\10.0.28000.0\km\x64;C:\Program Files (x86)\Windows Kits\10\Lib\wdf\kmdf\x64\$(KmdfVersion)</LibraryPath>
   </PropertyGroup>
 
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
@@ -62,13 +60,6 @@
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
     </Link>
-    <PostBuildEvent>
-      <Command>
-        copy /Y "$(ProjectDir)VirtualBth.inf" "$(OutDir)VirtualBth.inf"
-        "C:\Program Files (x86)\Windows Kits\10\bin\10.0.28000.0\x86\inf2cat.exe" /driver:"$(OutDir)." /os:10_X64
-        powershell -NoProfile -Command "$c = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=VirtualBthTest' }; if (-not $c) { $c = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=VirtualBthTest' -CertStoreLocation Cert:\CurrentUser\My }; &amp; 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.28000.0\x64\signtool.exe' sign /fd SHA256 /sha1 $c.Thumbprint '$(OutDir)VirtualBth.cat' '$(OutDir)VirtualBth.sys'"
-      </Command>
-    </PostBuildEvent>
   </ItemDefinitionGroup>
 
   <ItemGroup>

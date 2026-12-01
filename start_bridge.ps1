@@ -1,44 +1,39 @@
 param(
-    [Parameter(Mandatory = $true)][string]$WindowsIp,
-    [string]$Python = "python",
-    [string]$PhoneSshTarget,
-    [string]$PhoneDaemonPath = "/data/local/tmp/huawei_bt_bridge"
+    [string]$Python = "python"
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BridgePy = Join-Path $ProjectDir "bridge_win.py"
 
+# Check for Admin
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $MyInvocation.MyCommand.Path,
-              "-WindowsIp", $WindowsIp, "-Python", $Python, "-PhoneDaemonPath", $PhoneDaemonPath)
-    if ($PhoneSshTarget) { $args += @("-PhoneSshTarget", $PhoneSshTarget) }
-    Start-Process powershell.exe -Verb RunAs -ArgumentList $args -WorkingDirectory $ProjectDir
+    Write-Host "Elevating to Administrator..." -ForegroundColor Yellow
+    Start-Process powershell.exe -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $MyInvocation.MyCommand.Path, "-Python", $Python) -WorkingDirectory $ProjectDir
     exit
 }
 
 if (-not (Test-Path $BridgePy)) { throw "Missing $BridgePy" }
-if (-not (Get-Command $Python -ErrorAction SilentlyContinue)) { throw "Python executable not found: $Python" }
 
+# Firewall rule
 $ruleName = "BluetoothOverWifi TCP 9000"
 if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue)) {
+    Write-Host "Adding Firewall rule..." -ForegroundColor Gray
     New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9000 -Profile Any | Out-Null
 }
 
-# ADB is intentionally not used here. The phone connects to this listener over Wi-Fi.
-# Optionally start an already installed phone daemon through SSH; otherwise it must
-# already be running (for example from the phone's boot script or a Termux session).
-if ($PhoneSshTarget) {
-    if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { throw "OpenSSH client not found." }
-    $remote = "su -c 'nohup $PhoneDaemonPath $WindowsIp 9000 >/data/local/tmp/huawei_bt_bridge.log 2>&1 </dev/null &'"
-    Write-Host "Starting phone daemon over SSH at $PhoneSshTarget"
-    & ssh $PhoneSshTarget $remote
-    if ($LASTEXITCODE -ne 0) { throw "Could not start phone daemon over SSH." }
-} else {
-    Write-Host "Assuming phone daemon is already running and configured to connect to $WindowsIp`:9000."
-}
+$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notlike "*Loopback*" -and $_.IPv4Address -notlike "169.254.*" } | Select-Object -First 1).IPv4Address
 
-Write-Host "Listening for the phone on TCP 9000. ADB is not needed at runtime."
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "   Bluetooth Over Wifi - PC Bridge" -ForegroundColor Cyan
+Write-Host "========================================" -ForegroundColor Cyan
+Write-Host "1. Ensure the driver is installed (run .\install_driver.ps1)"
+Write-Host "2. On your phone (rooted, in Termux):"
+Write-Host "   $ gcc phone_bridge.c -o phone_bridge -lbluetooth"
+Write-Host "   $ sudo ./phone_bridge $ip 9000"
+Write-Host "========================================"
+Write-Host "Waiting for phone connection on $ip`:9000..."
+
 & $Python $BridgePy

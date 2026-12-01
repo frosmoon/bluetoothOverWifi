@@ -1,29 +1,53 @@
-# bluetoothOverWifi
+# Bluetooth Over Wifi (Production-Ready)
 
-## Runtime architecture
+This project allows you to use a rooted Android phone as a virtual Bluetooth adapter for your Windows PC over Wi-Fi or Ethernet.
 
-The phone is a Wi-Fi attached HCI controller. After its daemon is installed and
-started, USB and ADB are not part of the runtime data path. The phone connects
-to the Windows host on TCP port 9000; `bridge_win.py` listens on that port and
-translates H4 packets to and from the `VirtualBthBridge` KMDF sideband IOCTLs.
-The phone daemon exchanges those packets with the BCM4345C0 through the vendor
-HAL and `/dev/ttyAMA4`.
+## Features
+- **No PC Bluetooth Hardware Required**: Uses your phone's Bluetooth controller.
+- **Ethernet-to-Wifi Support**: Works as long as the PC and Phone can see each other on the network.
+- **Minimal Setup**: Includes a script to install the driver without complex tools.
 
-ADB or SSH can be used for one-time deployment. The Windows runner itself does
-not require ADB. Start it elevated with the host's Wi-Fi address:
+## Prerequisites
+1.  **Windows PC**: Windows 10/11 with `Testsigning` enabled (for the unsigned driver).
+    - Run in Admin PowerShell: `bcdedit /set testsigning on` and reboot.
+2.  **Rooted Android Phone**: With Termux installed.
+3.  **Visual Studio**: To build the `VirtualBth.sys` driver if you haven't already.
 
+## Setup Instructions
+
+### 1. Build and Install the Driver (PC)
+1.  Open `VirtualBth.sln` in Visual Studio and build for `x64` (Release).
+2.  Copy `VirtualBth.sys`, `VirtualBth.inf`, and `VirtualBth.cat` (if generated) to a folder.
+3.  Open Admin PowerShell in that folder and run:
+    ```powershell
+    .\install_driver.ps1
+    ```
+
+### 2. Start the Windows Bridge (PC)
+Run the bridge script. It will automatically add a firewall rule and show you your PC's IP.
 ```powershell
-.\start_bridge.ps1 -WindowsIp 192.168.1.10
+.\start_bridge.ps1
 ```
 
-This assumes the phone daemon is already running, for example from a boot
-script or Termux. To ask the runner to start an already installed daemon over
-SSH, provide a reachable SSH target:
+### 3. Start the Phone Server (Phone)
+1.  Install dependencies in Termux:
+    ```bash
+    pkg install clang bluez make
+    ```
+2.  Compile the server:
+    ```bash
+    gcc phone_bridge.c -o phone_bridge -lbluetooth
+    ```
+3.  Stop the native Bluetooth stack (as root):
+    ```bash
+    sudo hciconfig hci0 down
+    ```
+4.  Run the bridge (use the IP shown in `start_bridge.ps1`):
+    ```bash
+    sudo ./phone_bridge <PC_IP> 9000
+    ```
 
-```powershell
-.\start_bridge.ps1 -WindowsIp 192.168.1.10 -PhoneSshTarget user@192.168.1.20
-```
-
-`WindowsIp` must be reachable by the phone over Wi-Fi. The runner enables the
-inbound Windows Firewall rule for TCP 9000 and starts the Windows listener.
-
+## Troubleshooting
+- **Driver not loading**: Ensure `testsigning` is ON and you rebooted.
+- **Connection failed**: Check if you can `ping <PC_IP>` from Termux.
+- **HCI error**: Ensure `hciconfig hci0 down` was run as root on the phone before starting `phone_bridge`.

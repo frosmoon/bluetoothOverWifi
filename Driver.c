@@ -276,11 +276,15 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
     if (!NT_SUCCESS(status)) goto fail;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
+    // Control devices have no PnP/power lifecycle, so their queues must not
+    // wait for a D0 transition before accepting forwarded requests.
+    queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = BridgeEvtIoDeviceControl;
     status = WdfIoQueueCreate(ctrlDevice, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     if (!NT_SUCCESS(status)) goto fail;
 
     WDF_IO_QUEUE_CONFIG_INIT(&queueCfg, WdfIoQueueDispatchManual);
+    queueCfg.PowerManaged = WdfFalse;
     WDF_OBJECT_ATTRIBUTES_INIT(&qattrs);
     qattrs.EvtCleanupCallback = BridgeQueueCleanup;
     status = WdfIoQueueCreate(ctrlDevice, &queueCfg, &qattrs, &bridgeQueue);

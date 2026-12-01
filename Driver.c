@@ -258,8 +258,8 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
     WDF_IO_QUEUE_CONFIG queueCfg;
     WDF_OBJECT_ATTRIBUTES qattrs;
     WDFQUEUE bridgeQueue;
-    DECLARE_CONST_UNICODE_STRING(ntDevName, L"\\Device\\VirtualBthBridge");
-    DECLARE_CONST_UNICODE_STRING(dosSymLink, L"\\DosDevices\\VirtualBthBridge");
+    UNICODE_STRING ntDevName = RTL_CONSTANT_STRING(L"\\Device\\VirtualBthBridge");
+    UNICODE_STRING dosSymLink = RTL_CONSTANT_STRING(L"\\DosDevices\\VirtualBthBridge");
 
     ctrlInit = WdfControlDeviceInitAllocate(Driver, &SDDL_DEVOBJ_SYS_ALL_ADM_ALL);
     if (ctrlInit == NULL) {

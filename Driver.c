@@ -153,9 +153,11 @@ VOID VirtualBthEvtIoDeviceControl(
             if (NT_SUCCESS(status)) {
                 RtlZeroMemory(caps, sizeof(BTHX_CAPABILITIES));
                 caps->MaxAclTransferInSize = 1024;
-                caps->MaxScoChannels       = 0;
+                // BthPort refuses to start unless the transport advertises
+                // HCI-bypass SCO support and at least one SCO channel.
+                caps->ScoSupport           = ScoSupportHCIBypass;
+                caps->MaxScoChannels       = 1;
                 caps->IsDeviceIdleCapable  = FALSE;
-                caps->ScoSupport           = ScoSupportNone;
                 bytesReturned = sizeof(BTHX_CAPABILITIES);
             }
             break;

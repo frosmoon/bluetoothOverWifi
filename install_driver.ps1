@@ -30,7 +30,7 @@ $Source = @"
 using System;
 using System.Runtime.InteropServices;
 
-public class SetupApi {
+public class VBthSetupApi {
     [StructLayout(LayoutKind.Sequential)]
     public struct SP_DEVINFO_DATA {
         public int cbSize;
@@ -64,7 +64,7 @@ public class SetupApi {
 }
 "@
 
-Add-Type -TypeDefinition $Source
+if (-not ("VBthSetupApi" -as [type])) { Add-Type -TypeDefinition $Source }
 
 function Get-Win32Err { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
 
@@ -73,31 +73,31 @@ $HardwareId = "Root\VirtualBth"
 
 Write-Host "Creating root-enumerated device '$HardwareId'..."
 
-$DevInfoSet = [SetupApi]::SetupDiCreateDeviceInfoList([ref]$ClassGuid, [IntPtr]::Zero)
+$DevInfoSet = [VBthSetupApi]::SetupDiCreateDeviceInfoList([ref]$ClassGuid, [IntPtr]::Zero)
 if ($DevInfoSet -eq [IntPtr](-1)) { throw "SetupDiCreateDeviceInfoList failed (err $(Get-Win32Err))" }
 
 try {
-    $DevInfoData = New-Object SetupApi+SP_DEVINFO_DATA
+    $DevInfoData = New-Object VBthSetupApi+SP_DEVINFO_DATA
     $DevInfoData.cbSize = [System.Runtime.InteropServices.Marshal]::SizeOf($DevInfoData)
 
-    if (-not [SetupApi]::SetupDiCreateDeviceInfo($DevInfoSet, "VirtualBth", [ref]$ClassGuid, $null, [IntPtr]::Zero, [SetupApi]::DICD_GENERATE_ID, [ref]$DevInfoData)) {
+    if (-not [VBthSetupApi]::SetupDiCreateDeviceInfo($DevInfoSet, "VirtualBth", [ref]$ClassGuid, $null, [IntPtr]::Zero, [VBthSetupApi]::DICD_GENERATE_ID, [ref]$DevInfoData)) {
         throw "SetupDiCreateDeviceInfo failed (err $(Get-Win32Err))"
     }
 
     # REG_MULTI_SZ: string + 2 null terminators, UTF-16
     $HwIdBytes = [System.Text.Encoding]::Unicode.GetBytes($HardwareId + "`0`0")
-    if (-not [SetupApi]::SetupDiSetDeviceRegistryProperty($DevInfoSet, [ref]$DevInfoData, [SetupApi]::SPDRP_HARDWAREID, $HwIdBytes, $HwIdBytes.Length)) {
+    if (-not [VBthSetupApi]::SetupDiSetDeviceRegistryProperty($DevInfoSet, [ref]$DevInfoData, [VBthSetupApi]::SPDRP_HARDWAREID, $HwIdBytes, $HwIdBytes.Length)) {
         throw "SetupDiSetDeviceRegistryProperty failed (err $(Get-Win32Err))"
     }
 
-    if (-not [SetupApi]::SetupDiCallClassInstaller([SetupApi]::DIF_REGISTERDEVICE, $DevInfoSet, [ref]$DevInfoData)) {
+    if (-not [VBthSetupApi]::SetupDiCallClassInstaller([VBthSetupApi]::DIF_REGISTERDEVICE, $DevInfoSet, [ref]$DevInfoData)) {
         throw "SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed (err $(Get-Win32Err))"
     }
 
     Write-Host "Device created. Installing driver from '$FullInfPath'..."
 
     $NeedReboot = $false
-    if (-not [SetupApi]::UpdateDriverForPlugAndPlayDevices([IntPtr]::Zero, $HardwareId, $FullInfPath, [SetupApi]::INSTALLFLAG_FORCE, [ref]$NeedReboot)) {
+    if (-not [VBthSetupApi]::UpdateDriverForPlugAndPlayDevices([IntPtr]::Zero, $HardwareId, $FullInfPath, [VBthSetupApi]::INSTALLFLAG_FORCE, [ref]$NeedReboot)) {
         $err = Get-Win32Err
         throw "UpdateDriverForPlugAndPlayDevices failed with error code: $err. Make sure the driver is signed or testsigning is ON."
     }
@@ -106,5 +106,5 @@ try {
     if ($NeedReboot) { Write-Host "A reboot may be required." -ForegroundColor Yellow }
 
 } finally {
-    [void][SetupApi]::SetupDiDestroyDeviceInfoList($DevInfoSet)
+    [void][VBthSetupApi]::SetupDiDestroyDeviceInfoList($DevInfoSet)
 }

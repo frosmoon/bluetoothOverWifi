@@ -5,6 +5,7 @@ import struct
 import threading
 import logging
 import sys
+import time
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
@@ -70,6 +71,20 @@ def ioctl(handle, code, in_bytes=b"", out_size=4096):
     return out_buf.raw[:returned.value] if out_buf else b""
 
 
+def write_with_retry(h_write, ctx, timeout=2.0):
+    """BthPort may not have a READ pending yet (ERROR_NOT_READY): retry briefly instead of dropping the link."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            ioctl(h_write, IOCTL_VBTH_BRIDGE_WRITE, ctx, out_size=0)
+            return
+        except OSError as e:
+            if getattr(e, "winerror", None) == 21 and time.monotonic() < deadline:
+                time.sleep(0.002)
+                continue
+            raise
+
+
 def recv_exact(sock, count):
     data = bytearray()
     while len(data) < count:
@@ -126,7 +141,7 @@ def phone_to_win(h_write, conn, stop_event):
 
                 # Wrap in driver context and send
                 ctx = struct.pack("<IB", len(payload), pkt_type) + payload
-                ioctl(h_write, IOCTL_VBTH_BRIDGE_WRITE, ctx, out_size=0)
+                write_with_retry(h_write, ctx)
             except Exception as e:
                 if not stop_event.is_set():
                     logger.error(f"Error in phone_to_win: {e}")

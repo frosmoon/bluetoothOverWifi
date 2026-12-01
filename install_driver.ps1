@@ -25,6 +25,20 @@ if (-not $FullInfPath) {
     exit 1
 }
 
+# Remove any previous root-enumerated adapter instances from this project so
+# repeated installs do not leave stale or duplicate VirtualBth devices behind.
+Write-Host "Removing previous VirtualBth device instances..."
+$oldDevices = @(Get-PnpDevice -ErrorAction Stop | Where-Object {
+    $_.InstanceId -like 'ROOT\VIRTUALBTH\*'
+})
+foreach ($oldDevice in $oldDevices) {
+    Write-Host "  Removing $($oldDevice.InstanceId)..."
+    & "$env:windir\System32\pnputil.exe" /remove-device $oldDevice.InstanceId
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to remove old VirtualBth device $($oldDevice.InstanceId) (pnputil exit $LASTEXITCODE)."
+    }
+}
+
 # --- P/Invoke ---
 $Source = @"
 using System;

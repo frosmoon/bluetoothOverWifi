@@ -28,6 +28,10 @@ if (-not $FullInfPath) {
 # Remove any previous root-enumerated adapter instances from this project so
 # repeated installs do not leave stale or duplicate VirtualBth devices behind.
 Write-Host "Removing previous VirtualBth device instances..."
+$oldPackages = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object {
+    $_.DeviceID -like 'ROOT\VIRTUALBTH\*' -and $_.InfName -match '^oem\d+\.inf$'
+} | Select-Object -ExpandProperty InfName -Unique)
+
 $oldDevices = @(Get-PnpDevice -ErrorAction Stop | Where-Object {
     $_.InstanceId -like 'ROOT\VIRTUALBTH\*'
 })
@@ -36,6 +40,21 @@ foreach ($oldDevice in $oldDevices) {
     & "$env:windir\System32\pnputil.exe" /remove-device $oldDevice.InstanceId
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to remove old VirtualBth device $($oldDevice.InstanceId) (pnputil exit $LASTEXITCODE)."
+    }
+}
+
+# Remove previously staged packages for this project too. Removing only the
+# devnode can leave Windows selecting an older package with the same hardware
+# ID (for example, the old Bluetooth-class INF instead of the current System
+# bus INF).
+$RebootRequiredByCleanup = $false
+foreach ($oldPackage in $oldPackages) {
+    Write-Host "Removing previous driver package $oldPackage..."
+    & "$env:windir\System32\pnputil.exe" /delete-driver $oldPackage /uninstall /force
+    if ($LASTEXITCODE -eq 3010) {
+        $RebootRequiredByCleanup = $true
+    } elseif ($LASTEXITCODE -ne 0) {
+        throw "Failed to remove old VirtualBth package $oldPackage (pnputil exit $LASTEXITCODE)."
     }
 }
 
@@ -132,7 +151,7 @@ try {
     }
 
     Write-Host "Driver installed successfully!" -ForegroundColor Green
-    if ($NeedReboot) { Write-Host "A reboot may be required." -ForegroundColor Yellow }
+    if ($NeedReboot -or $RebootRequiredByCleanup) { Write-Host "A reboot is required to finish replacing the driver." -ForegroundColor Yellow }
 
 } finally {
     [void][VBthSetupApi2]::SetupDiDestroyDeviceInfoList($DevInfoSet)

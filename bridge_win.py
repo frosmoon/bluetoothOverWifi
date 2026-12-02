@@ -126,6 +126,36 @@ def log_hci_event(payload):
         return
 
     event_code = payload[0]
+    if event_code == 0x0E and len(payload) >= 5:
+        opcode = struct.unpack_from("<H", payload, 3)[0]
+        status = payload[5] if len(payload) >= 6 else None
+        logger.info("Phone Command Complete opcode=0x%04X status=%s",
+                    opcode, "n/a" if status is None else f"0x{status:02X}")
+        return
+    if event_code == 0x0F and len(payload) >= 6:
+        status = payload[2]
+        opcode = struct.unpack_from("<H", payload, 4)[0]
+        logger.info("Phone Command Status opcode=0x%04X status=0x%02X", opcode, status)
+        return
+    if event_code == 0x03 and len(payload) >= 11:
+        status = payload[2]
+        address = format_bd_addr(payload[5:11])
+        logger.info("Classic Connection Complete status=0x%02X address=%s", status, address)
+        return
+    if event_code == 0x04 and len(payload) >= 12:
+        address = format_bd_addr(payload[2:8])
+        link_type = payload[11]
+        logger.info("Classic Connection Request address=%s link_type=0x%02X", address, link_type)
+        return
+    if event_code == 0x16 and len(payload) >= 8:
+        logger.info("PIN Code Request address=%s", format_bd_addr(payload[2:8]))
+        return
+    if event_code == 0x33 and len(payload) >= 12:
+        address = format_bd_addr(payload[2:8])
+        numeric_value = struct.unpack_from("<I", payload, 8)[0]
+        logger.info("User Confirmation Request address=%s numeric_value=%06d",
+                    address, numeric_value)
+        return
     if event_code == 0x3E and len(payload) >= 3:
         subevent = payload[2]
         logger.info("Phone LE Meta Event subevent 0x%02X", subevent)
@@ -241,7 +271,9 @@ def win_to_phone(h_read, conn, stop_event):
                     opcode = struct.unpack_from("<H", payload)[0]
                     logger.info("Windows HCI command 0x%04X -> phone", opcode)
                 elif h4_type == 0x02:
-                    logger.debug("Windows HCI ACL packet -> phone (%d bytes)", len(payload))
+                    acl_handle = struct.unpack_from("<H", payload)[0] & 0x0FFF
+                    logger.info("Windows HCI ACL packet -> phone handle=0x%04X (%d bytes)",
+                                acl_handle, len(payload) - 4)
 
                 try:
                     conn.sendall(bytes((h4_type,)) + payload)
@@ -274,7 +306,9 @@ def phone_to_win(h_write, conn, stop_event):
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])
                     bthx_type = pkt_type
-                    logger.debug("Phone HCI ACL packet -> Windows (%d bytes)", len(payload))
+                    acl_handle = struct.unpack_from("<H", payload)[0] & 0x0FFF
+                    logger.info("Phone HCI ACL packet -> Windows handle=0x%04X (%d bytes)",
+                                acl_handle, len(payload) - 4)
                 else:
                     logger.warning(f"Unknown H4 packet type 0x{pkt_type:02x}")
                     break

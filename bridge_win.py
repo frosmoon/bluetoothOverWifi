@@ -120,7 +120,7 @@ def ad_name(data):
 
 
 def log_hci_event(payload):
-    """Log discovery event contents so empty/unnamed reports are distinguishable."""
+    """Log discovery and pairing event contents."""
     if not payload:
         logger.info("Phone HCI event with empty payload")
         return
@@ -128,10 +128,6 @@ def log_hci_event(payload):
     event_code = payload[0]
     if event_code == 0x3E and len(payload) >= 3:
         subevent = payload[2]
-        logger.info("Phone LE Meta Event subevent 0x%02X", subevent)
-
-        # LE Advertising Report: each entry is event type, address type,
-        # address, data length, data, and RSSI.
         if subevent == 0x02 and len(payload) >= 4:
             count = payload[3]
             offset = 4
@@ -151,13 +147,11 @@ def log_hci_event(payload):
                 rssi = struct.unpack_from("b", payload, offset + data_len)[0]
                 offset += data_len + 1
                 name = ad_name(data)
-                logger.info(
-                    "LE device %s addr_type=%d event_type=%d RSSI=%d dBm name=%r",
-                    address, address_type, event_type, rssi, name,
-                )
-
-        # LE Extended Advertising Report has a 24-byte fixed entry header,
-        # followed by the advertising data.
+                if name:
+                    logger.info(
+                        "LE device %s addr_type=%d event_type=%d RSSI=%d dBm name=%r",
+                        address, address_type, event_type, rssi, name,
+                    )
         elif subevent == 0x0D and len(payload) >= 4:
             count = payload[3]
             offset = 4
@@ -176,10 +170,23 @@ def log_hci_event(payload):
                     break
                 name = ad_name(payload[offset:offset + data_len])
                 offset += data_len
-                logger.info(
-                    "LE extended device %s addr_type=%d event_type=0x%04X RSSI=%d dBm name=%r",
-                    address, address_type, event_type, rssi, name,
-                )
+                if name:
+                    logger.info(
+                        "LE extended device %s addr_type=%d event_type=0x%04X RSSI=%d dBm name=%r",
+                        address, address_type, event_type, rssi, name,
+                    )
+        elif subevent in (0x01, 0x0A) and len(payload) >= 12:
+            status = payload[3]
+            handle = struct.unpack_from("<H", payload, 4)[0]
+            role = payload[6]
+            addr_type = payload[7]
+            address = format_bd_addr(payload[8:14])
+            logger.info(
+                "LE Connection Complete status=0x%02X handle=0x%04X role=%d peer=%s (type=%d)",
+                status, handle, role, address, addr_type,
+            )
+        else:
+            logger.info("Phone LE Meta Event subevent 0x%02X (%d bytes)", subevent, len(payload) - 2)
         return
 
     if event_code in (0x02, 0x22) and len(payload) >= 3:
@@ -191,12 +198,8 @@ def log_hci_event(payload):
                 logger.warning("Truncated classic inquiry result (%d bytes)", len(payload))
                 break
             address = format_bd_addr(payload[offset:offset + 6])
-            if event_code == 0x02:
-                device_class = payload[offset + 8:offset + 11]
-                rssi = None
-            else:
-                device_class = payload[offset + 8:offset + 11]
-                rssi = struct.unpack_from("b", payload, offset + 13)[0]
+            device_class = payload[offset + 8:offset + 11]
+            rssi = None if event_code == 0x02 else struct.unpack_from("b", payload, offset + 13)[0]
             logger.info("Classic inquiry device %s class=%s RSSI=%s",
                         address, device_class[::-1].hex(":"), rssi)
             offset += entry_size
@@ -209,6 +212,25 @@ def log_hci_event(payload):
         logger.info("Remote name complete status=0x%02X %s name=%r", status, address, name)
         return
 
+    if event_code == 0x04 and len(payload) >= 12:
+        address = format_bd_addr(payload[2:8])
+        link_type = payload[11]
+        logger.info("Incoming Classic Connection Request from %s link_type=%d", address, link_type)
+        return
+
+    if event_code == 0x03 and len(payload) >= 13:
+        status = payload[2]
+        handle = struct.unpack_from("<H", payload, 3)[0]
+        address = format_bd_addr(payload[5:11])
+        logger.info("Classic Connection Complete status=0x%02X handle=0x%04X peer=%s", status, handle, address)
+        return
+
+    if event_code == 0x33 and len(payload) >= 12:
+        address = format_bd_addr(payload[2:8])
+        passkey = struct.unpack_from("<I", payload, 8)[0]
+        logger.info("SSP User Confirmation Request for %s -> PIN %06d", address, passkey)
+        return
+
     logger.info("Phone HCI event 0x%02X (%d parameter bytes)", event_code, len(payload) - 2)
 
 
@@ -217,7 +239,6 @@ def win_to_phone(h_read, conn, stop_event):
     try:
         while not stop_event.is_set():
             try:
-                # This IOCTL blocks in the driver until a packet is available
                 try:
                     raw = ioctl(h_read, IOCTL_VBTH_BRIDGE_READ)
                 except Exception as e:
@@ -230,18 +251,18 @@ def win_to_phone(h_read, conn, stop_event):
                 data_len, pkt_type = struct.unpack_from("<IB", raw)
                 payload = raw[5:5 + data_len]
 
-                # BTHX packet types use the same values as H4 packet types.
-                # Preserve the type byte when forwarding to the phone.
-                if pkt_type not in (0x01, 0x02):
-                    logger.error("Unexpected HCI write packet type %d", pkt_type)
+                # BTHX_HCI_PACKET_TYPE enum: Command=0, AclData=1
+                # H4 UART framing bytes: Command=0x01, AclData=0x02
+                h4_type = {0: 0x01, 1: 0x02}.get(pkt_type)
+                if h4_type is None:
+                    logger.error("Unexpected BTHX write packet type %d", pkt_type)
                     break
-                h4_type = pkt_type
 
                 if h4_type == 0x01 and len(payload) >= 3:
                     opcode = struct.unpack_from("<H", payload)[0]
                     logger.info("Windows HCI command 0x%04X -> phone", opcode)
                 elif h4_type == 0x02:
-                    logger.debug("Windows HCI ACL packet -> phone (%d bytes)", len(payload))
+                    logger.info("Windows HCI ACL packet -> phone (%d bytes)", len(payload))
 
                 try:
                     conn.sendall(bytes((h4_type,)) + payload)
@@ -265,21 +286,21 @@ def phone_to_win(h_write, conn, stop_event):
                 pkt_type = recv_exact(conn, 1)[0]
                 payload = b""
 
-                if pkt_type == 0x04:  # H4 Event -> BTHX HciPacketEvent (4)
+                if pkt_type == 0x04:  # H4 Event -> BTHX HciPacketEvent (2)
                     hdr = recv_exact(conn, 2)
                     payload = hdr + recv_exact(conn, hdr[1])
-                    bthx_type = pkt_type
+                    bthx_type = 2
                     log_hci_event(payload)
-                elif pkt_type == 0x02:  # ACL
+                elif pkt_type == 0x02:  # H4 ACL -> BTHX HciPacketAclData (1)
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])
-                    bthx_type = pkt_type
-                    logger.debug("Phone HCI ACL packet -> Windows (%d bytes)", len(payload))
+                    bthx_type = 1
+                    logger.info("Phone HCI ACL packet -> Windows (%d bytes)", len(payload))
                 else:
                     logger.warning(f"Unknown H4 packet type 0x{pkt_type:02x}")
                     break
 
-                # BTHX packet types match H4 packet type bytes (event=4, ACL=2).
+                # BTHX_HCI_PACKET_TYPE enum: AclData=1, Event=2
                 ctx = struct.pack("<IB", len(payload), bthx_type) + payload
                 write_with_retry(h_write, ctx)
             except Exception as e:
@@ -319,8 +340,6 @@ def main():
             t1.start()
             t2.start()
 
-            # Let the Windows-to-phone thread park a bridge READ before the
-            # Bluetooth child is enumerated and Windows starts HCI traffic.
             time.sleep(0.1)
             try:
                 ioctl(h_write, IOCTL_VBTH_BRIDGE_ENABLE_RADIO, struct.pack("<I", 1), out_size=0)
@@ -332,12 +351,9 @@ def main():
                 pass
 
             logger.info("Connection lost. Cleaning up...")
-            # win_to_phone may be blocked in synchronous DeviceIoControl on
-            # the driver's manual read queue. Cancel it before reusing h_read
-            # for the next phone connection.
             if not kernel32.CancelIoEx(h_read, None):
                 cancel_error = ctypes.get_last_error()
-                if cancel_error not in (0, 1168):  # no pending request
+                if cancel_error not in (0, 1168):
                     logger.debug("CancelIoEx returned WinError %d", cancel_error)
             try:
                 conn.shutdown(socket.SHUT_RDWR)

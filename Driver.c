@@ -5,13 +5,16 @@
 #include <bthxddi.h>
 
 #define FILE_DEVICE_VBTH 0x8000
-#define IOCTL_VBTH_BRIDGE_READ         CTL_CODE(FILE_DEVICE_VBTH, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_VBTH_BRIDGE_WRITE        CTL_CODE(FILE_DEVICE_VBTH, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VBTH_BRIDGE_READ  CTL_CODE(FILE_DEVICE_VBTH, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_VBTH_BRIDGE_WRITE CTL_CODE(FILE_DEVICE_VBTH, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VBTH_BRIDGE_ENABLE_RADIO CTL_CODE(FILE_DEVICE_VBTH, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 // Size of the HCI header ([DataLen:4][Type:1]) in front of Data
 #define HCI_HDR_SIZE ((size_t)FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data))
 
+//
+// Per-PnP-device context. Only the PnP device's own callbacks touch this.
+//
 typedef struct _DEVICE_CONTEXT {
     WDFQUEUE     BthEventReadQueue; // parked BTHX event reads
     WDFQUEUE     BthAclReadQueue;   // parked BTHX ACL reads
@@ -26,14 +29,20 @@ typedef struct _VBTH_CHILD_DESCRIPTION {
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
 
+//
+// Driver-wide state shared between the PnP device and the control device.
+// The control device lives for the whole driver lifetime, the PnP device can
+// come and go, so neither side may keep raw pointers into the other.
+// Everything here is protected by Lock and cleared by the owners' cleanup callbacks.
+//
 static struct {
-    WDFSPINLOCK  Lock;
-    WDFDEVICE    MainDevice;        // NULL when no PnP device is present
-    WDFCHILDLIST ChildList;         // Bluetooth PDO is added after phone connection
-    WDFQUEUE     BthEventReadQueue; // owned by MainDevice
-    WDFQUEUE     BthAclReadQueue;   // owned by MainDevice
-    WDFQUEUE     BthWriteQueue;     // owned by MainDevice
-    WDFQUEUE     BridgeReadQueue;   // owned by the control device
+    WDFSPINLOCK Lock;
+    WDFDEVICE   MainDevice;       // NULL when no PnP device is present
+    WDFCHILDLIST ChildList;        // Bluetooth PDO is added after phone connection
+    WDFQUEUE    BthEventReadQueue;// owned by MainDevice
+    WDFQUEUE    BthAclReadQueue;  // owned by MainDevice
+    WDFQUEUE    BthWriteQueue;    // owned by MainDevice
+    WDFQUEUE    BridgeReadQueue;  // owned by the control device
 } g_Vbth;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -105,7 +114,6 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(IdentificationDescription);
-    UNREFERENCED_PARAMETER(ChildList);
 
     status = WdfPdoInitAssignDeviceID(ChildInit, &deviceId);
     if (!NT_SUCCESS(status)) return status;
@@ -116,6 +124,8 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     status = WdfPdoInitAddCompatibleID(ChildInit, &compatibleId);
     if (!NT_SUCCESS(status)) return status;
 
+    // The Microsoft Bluetooth serial bus sample creates the function PDO as
+    // a bus-extender device and identifies it through MS_BTHX_BTHMINI.
     WdfDeviceInitSetDeviceType(ChildInit, FILE_DEVICE_BUS_EXTENDER);
     status = WdfPdoInitAddDeviceText(ChildInit, &deviceText, &deviceText, 0x0409);
     if (!NT_SUCCESS(status)) return status;
@@ -132,6 +142,8 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     pnpCaps.UINumber = 1;
     WdfDeviceSetPnpCapabilities(child, &pnpCaps);
 
+    // This transport has no suspend/wake implementation. Keep the radio in
+    // D0 while Windows is working and report D3 for system sleep/shutdown.
     WDF_DEVICE_POWER_CAPABILITIES_INIT(&powerCaps);
     powerCaps.DeviceD1 = WdfFalse;
     powerCaps.DeviceD2 = WdfFalse;
@@ -149,11 +161,13 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     WdfDeviceSetPowerCapabilities(child, &powerCaps);
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
+    // The Bluetooth core queries version/capabilities before this PDO starts.
     queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = VirtualBthEvtChildIoDeviceControl;
     status = WdfIoQueueCreate(child, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     if (!NT_SUCCESS(status)) return status;
 
+    UNREFERENCED_PARAMETER(ChildList);
     return STATUS_SUCCESS;
 }
 
@@ -171,8 +185,8 @@ VOID BthQueueCleanup(WDFOBJECT Object)
 {
     WdfSpinLockAcquire(g_Vbth.Lock);
     if (g_Vbth.BthEventReadQueue == (WDFQUEUE)Object) g_Vbth.BthEventReadQueue = NULL;
-    if (g_Vbth.BthAclReadQueue == (WDFQUEUE)Object)   g_Vbth.BthAclReadQueue = NULL;
-    if (g_Vbth.BthWriteQueue == (WDFQUEUE)Object)     g_Vbth.BthWriteQueue = NULL;
+    if (g_Vbth.BthAclReadQueue == (WDFQUEUE)Object) g_Vbth.BthAclReadQueue = NULL;
+    if (g_Vbth.BthWriteQueue == (WDFQUEUE)Object) g_Vbth.BthWriteQueue = NULL;
     WdfSpinLockRelease(g_Vbth.Lock);
 }
 
@@ -185,6 +199,10 @@ VOID BridgeQueueCleanup(WDFOBJECT Object)
     WdfSpinLockRelease(g_Vbth.Lock);
 }
 
+//
+// Completes one parked READ request (BthPort's or the bridge's) with a packet.
+// Returns STATUS_DEVICE_NOT_READY when nobody is waiting for data right now.
+//
 static NTSTATUS DeliverPacket(BOOLEAN ToBth, UCHAR PacketType, PUCHAR Payload, ULONG PayloadLen)
 {
     WDFREQUEST readReq = NULL;
@@ -236,6 +254,8 @@ static NTSTATUS DeliverPacket(BOOLEAN ToBth, UCHAR PacketType, PUCHAR Payload, U
     return STATUS_SUCCESS;
 }
 
+// Pair queued BthPort writes with bridge reads. Both queues are manual and
+// access to their pairwise dequeue is serialized by g_Vbth.Lock.
 static VOID DeliverQueuedWrites(VOID)
 {
     for (;;) {
@@ -247,15 +267,15 @@ static VOID DeliverQueuedWrites(VOID)
         NTSTATUS requeueStatus = STATUS_SUCCESS;
         WDFMEMORY inMemory = NULL;
         WDFMEMORY writtenMemory = NULL;
-        PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
-        PULONG bytesWritten = NULL;
+        PBTHX_HCI_READ_WRITE_CONTEXT inCtx;
+        PULONG bytesWritten;
         size_t inSize = 0;
         size_t writtenSize = 0;
         PVOID outBuffer = NULL;
         size_t outSize = 0;
-        size_t needed = 0;
-        ULONG payloadLen = 0;
-        UCHAR packetType = 0;
+        size_t needed;
+        ULONG payloadLen;
+        UCHAR packetType;
 
         WdfSpinLockAcquire(g_Vbth.Lock);
         writeQueue = g_Vbth.BthWriteQueue;
@@ -268,6 +288,7 @@ static VOID DeliverQueuedWrites(VOID)
         if (NT_SUCCESS(status)) {
             status = WdfIoQueueRetrieveNextRequest(bridgeQueue, &bridgeReq);
             if (!NT_SUCCESS(status)) {
+                // Restore the write to its queue until a bridge read arrives.
                 requeueStatus = WdfRequestForwardToIoQueue(writeReq, writeQueue);
                 if (NT_SUCCESS(requeueStatus)) writeReq = NULL;
             }
@@ -320,6 +341,9 @@ static VOID DeliverQueuedWrites(VOID)
     }
 }
 
+//
+// IOCTLs coming from BthPort on the PnP device
+//
 VOID VirtualBthEvtIoDeviceControl(
     WDFQUEUE Queue,
     WDFREQUEST Request,
@@ -331,8 +355,6 @@ VOID VirtualBthEvtIoDeviceControl(
     PDEVICE_CONTEXT devCtx = GetDeviceContext(device);
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     size_t bytesReturned = 0;
-
-    UNREFERENCED_PARAMETER(InputBufferLength);
 
     switch (IoControlCode) {
         case IOCTL_BTHX_GET_VERSION: {
@@ -381,6 +403,8 @@ VOID VirtualBthEvtIoDeviceControl(
                 } else {
                     RtlZeroMemory(caps, sizeof(BTHX_CAPABILITIES));
                     caps->MaxAclTransferInSize = 1024;
+                    // BthPort refuses to start unless the transport advertises
+                    // HCI-bypass SCO support and at least one SCO channel.
                     caps->ScoSupport           = ScoSupportHCIBypass;
                     caps->MaxScoChannels       = 1;
                     caps->IsDeviceIdleCapable  = FALSE;
@@ -391,6 +415,7 @@ VOID VirtualBthEvtIoDeviceControl(
         }
 
         case IOCTL_BTHX_WRITE_HCI: {
+            // BthPort -> phone: queue until the bridge posts a READ.
             WDFMEMORY inMemory = NULL;
             PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
             size_t inSize = 0;
@@ -420,6 +445,7 @@ VOID VirtualBthEvtIoDeviceControl(
         }
 
         case IOCTL_BTHX_READ_HCI: {
+            // BthPort specifies which packet class it is waiting for.
             WDFMEMORY inMemory = NULL;
             size_t inSize = 0;
             UCHAR packetType;
@@ -431,6 +457,8 @@ VOID VirtualBthEvtIoDeviceControl(
                 if (inSize < sizeof(UCHAR)) {
                     status = STATUS_BUFFER_TOO_SMALL;
                 } else {
+                    // BTHX specifies this input as a UCHAR, even though the
+                    // packet type constants are declared as a C enum.
                     packetType = *(PUCHAR)inBuffer;
                     if (packetType == HciPacketEvent) {
                         readQueue = devCtx->BthEventReadQueue;
@@ -460,6 +488,9 @@ VOID VirtualBthEvtIoDeviceControl(
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
+//
+// IOCTLs coming from the user-mode bridge on the control device
+//
 VOID BridgeEvtIoDeviceControl(
     WDFQUEUE Queue,
     WDFREQUEST Request,
@@ -473,6 +504,7 @@ VOID BridgeEvtIoDeviceControl(
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
 
     if (IoControlCode == IOCTL_VBTH_BRIDGE_READ) {
+        // Park the request until BthPort sends something for the phone
         if (OutputBufferLength < HCI_HDR_SIZE) {
             status = STATUS_BUFFER_TOO_SMALL;
         } else {
@@ -492,6 +524,7 @@ VOID BridgeEvtIoDeviceControl(
             }
         }
     } else if (IoControlCode == IOCTL_VBTH_BRIDGE_WRITE) {
+        // Phone -> BthPort: complete one of BthPort's pending READs
         PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
         size_t inSize = 0;
         status = WdfRequestRetrieveInputBuffer(Request, HCI_HDR_SIZE, (PVOID*)&inCtx, &inSize);
@@ -500,9 +533,7 @@ VOID BridgeEvtIoDeviceControl(
                 status = STATUS_BUFFER_TOO_SMALL;
             } else {
                 status = DeliverPacket(TRUE, inCtx->Type, inCtx->Data, inCtx->DataLen);
-                if (!NT_SUCCESS(status) && status != STATUS_DEVICE_NOT_READY) {
-                    KdPrint(("VBTH: bridge DeliverPacket(type=%u) -> 0x%08X\n", inCtx->Type, status));
-                }
+                KdPrint(("VBTH: bridge DeliverPacket -> 0x%08X\n", status));
             }
         }
     } else if (IoControlCode == IOCTL_VBTH_BRIDGE_ENABLE_RADIO) {
@@ -516,6 +547,9 @@ VOID BridgeEvtIoDeviceControl(
     WdfRequestComplete(Request, status);
 }
 
+//
+// Control device: created once in DriverEntry, lives as long as the driver.
+//
 static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
 {
     NTSTATUS status;
@@ -542,6 +576,8 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
     if (!NT_SUCCESS(status)) goto fail;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
+    // Control devices have no PnP/power lifecycle, so their queues must not
+    // wait for a D0 transition before accepting forwarded requests.
     queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = BridgeEvtIoDeviceControl;
     status = WdfIoQueueCreate(ctrlDevice, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
@@ -571,6 +607,9 @@ fail:
     return status;
 }
 
+//
+// Root-enumerated bus FDO. Its child PDO is the Bluetooth radio seen by BthPort.
+//
 NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 {
     NTSTATUS status;
@@ -584,6 +623,7 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     UNREFERENCED_PARAMETER(Driver);
 
+    // Only one virtual controller: a second instance would fight over the bridge queues
     WdfSpinLockAcquire(g_Vbth.Lock);
     alreadyPresent = (g_Vbth.MainDevice != NULL);
     WdfSpinLockRelease(g_Vbth.Lock);
@@ -594,8 +634,10 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_CHILD_LIST_CONFIG_INIT(&childListCfg, sizeof(VBTH_CHILD_DESCRIPTION), VirtualBthEvtChildListCreateDevice);
     WdfFdoInitSetDefaultChildListConfig(DeviceInit, &childListCfg, WDF_NO_OBJECT_ATTRIBUTES);
 
+    // This root-enumerated device is the bus FDO. Windows' Bluetooth stack
+    // binds to the Bluetooth child PDO created below, not to this bus device.
     WdfDeviceInitSetDeviceType(DeviceInit, FILE_DEVICE_BUS_EXTENDER);
-    Wdf_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, DEVICE_CONTEXT);
     attrs.EvtCleanupCallback = MainDeviceCleanup;
 
     status = WdfDeviceCreate(&DeviceInit, &attrs, &device);
@@ -604,13 +646,11 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     devCtx = GetDeviceContext(device);
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
-    queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = VirtualBthEvtIoDeviceControl;
     status = WdfIoQueueCreate(device, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     if (!NT_SUCCESS(status)) return status;
 
     WDF_IO_QUEUE_CONFIG_INIT(&queueCfg, WdfIoQueueDispatchManual);
-    queueCfg.PowerManaged = WdfFalse;
     WDF_OBJECT_ATTRIBUTES_INIT(&qattrs);
     qattrs.EvtCleanupCallback = BthQueueCleanup;
     status = WdfIoQueueCreate(device, &queueCfg, &qattrs, &devCtx->BthEventReadQueue);

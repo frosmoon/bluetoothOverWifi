@@ -18,6 +18,7 @@
 typedef struct _DEVICE_CONTEXT {
     WDFQUEUE     BthEventReadQueue; // parked BTHX event reads
     WDFQUEUE     BthAclReadQueue;   // parked BTHX ACL reads
+    WDFQUEUE     BthWriteQueue;     // BthPort writes waiting for bridge reads
     BTHX_VERSION Version;
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -40,6 +41,7 @@ static struct {
     WDFCHILDLIST ChildList;        // Bluetooth PDO is added after phone connection
     WDFQUEUE    BthEventReadQueue;// owned by MainDevice
     WDFQUEUE    BthAclReadQueue;  // owned by MainDevice
+    WDFQUEUE    BthWriteQueue;    // owned by MainDevice
     WDFQUEUE    BridgeReadQueue;  // owned by the control device
 } g_Vbth;
 
@@ -184,6 +186,7 @@ VOID BthQueueCleanup(WDFOBJECT Object)
     WdfSpinLockAcquire(g_Vbth.Lock);
     if (g_Vbth.BthEventReadQueue == (WDFQUEUE)Object) g_Vbth.BthEventReadQueue = NULL;
     if (g_Vbth.BthAclReadQueue == (WDFQUEUE)Object) g_Vbth.BthAclReadQueue = NULL;
+    if (g_Vbth.BthWriteQueue == (WDFQUEUE)Object) g_Vbth.BthWriteQueue = NULL;
     WdfSpinLockRelease(g_Vbth.Lock);
 }
 
@@ -249,6 +252,93 @@ static NTSTATUS DeliverPacket(BOOLEAN ToBth, UCHAR PacketType, PUCHAR Payload, U
     RtlCopyMemory(outCtx->Data, Payload, PayloadLen);
     WdfRequestCompleteWithInformation(readReq, STATUS_SUCCESS, needed);
     return STATUS_SUCCESS;
+}
+
+// Pair queued BthPort writes with bridge reads. Both queues are manual and
+// access to their pairwise dequeue is serialized by g_Vbth.Lock.
+static VOID DeliverQueuedWrites(VOID)
+{
+    for (;;) {
+        WDFREQUEST writeReq = NULL;
+        WDFREQUEST bridgeReq = NULL;
+        WDFQUEUE writeQueue;
+        WDFQUEUE bridgeQueue;
+        NTSTATUS status;
+        NTSTATUS requeueStatus = STATUS_SUCCESS;
+        WDFMEMORY inMemory = NULL;
+        WDFMEMORY writtenMemory = NULL;
+        PBTHX_HCI_READ_WRITE_CONTEXT inCtx;
+        PULONG bytesWritten;
+        size_t inSize = 0;
+        size_t writtenSize = 0;
+        PVOID outBuffer = NULL;
+        size_t outSize = 0;
+        size_t needed;
+        ULONG payloadLen;
+        UCHAR packetType;
+
+        WdfSpinLockAcquire(g_Vbth.Lock);
+        writeQueue = g_Vbth.BthWriteQueue;
+        bridgeQueue = g_Vbth.BridgeReadQueue;
+        if (writeQueue == NULL || bridgeQueue == NULL) {
+            WdfSpinLockRelease(g_Vbth.Lock);
+            return;
+        }
+        status = WdfIoQueueRetrieveNextRequest(writeQueue, &writeReq);
+        if (NT_SUCCESS(status)) {
+            status = WdfIoQueueRetrieveNextRequest(bridgeQueue, &bridgeReq);
+            if (!NT_SUCCESS(status)) {
+                // Restore the write to its queue until a bridge read arrives.
+                requeueStatus = WdfRequestForwardToIoQueue(writeReq, writeQueue);
+                if (NT_SUCCESS(requeueStatus)) writeReq = NULL;
+            }
+        }
+        WdfSpinLockRelease(g_Vbth.Lock);
+
+        if (!NT_SUCCESS(requeueStatus)) {
+            KdPrint(("VBTH: IOCTL 0x%08X requeue -> 0x%08X\n",
+                     IOCTL_BTHX_WRITE_HCI, requeueStatus));
+            WdfRequestComplete(writeReq, requeueStatus);
+            return;
+        }
+        if (writeReq == NULL || bridgeReq == NULL) {
+            return;
+        }
+
+        status = WdfRequestRetrieveInputMemory(writeReq, &inMemory);
+        if (NT_SUCCESS(status)) {
+            inCtx = (PBTHX_HCI_READ_WRITE_CONTEXT)WdfMemoryGetBuffer(inMemory, &inSize);
+            if (inSize < HCI_HDR_SIZE || inCtx->DataLen > inSize - HCI_HDR_SIZE) {
+                status = STATUS_BUFFER_TOO_SMALL;
+            }
+        }
+        if (NT_SUCCESS(status)) {
+            status = WdfRequestRetrieveOutputMemory(writeReq, &writtenMemory);
+            if (NT_SUCCESS(status)) {
+                bytesWritten = (PULONG)WdfMemoryGetBuffer(writtenMemory, &writtenSize);
+                if (writtenSize < sizeof(*bytesWritten)) status = STATUS_BUFFER_TOO_SMALL;
+            }
+        }
+        if (NT_SUCCESS(status)) {
+            payloadLen = inCtx->DataLen;
+            packetType = inCtx->Type;
+            needed = HCI_HDR_SIZE + (size_t)payloadLen;
+            status = WdfRequestRetrieveOutputBuffer(bridgeReq, needed, &outBuffer, &outSize);
+        }
+        if (NT_SUCCESS(status)) {
+            PBTHX_HCI_READ_WRITE_CONTEXT outCtx = (PBTHX_HCI_READ_WRITE_CONTEXT)outBuffer;
+            outCtx->DataLen = payloadLen;
+            outCtx->Type = packetType;
+            RtlCopyMemory(outCtx->Data, inCtx->Data, payloadLen);
+            *bytesWritten = payloadLen;
+            WdfRequestCompleteWithInformation(bridgeReq, STATUS_SUCCESS, needed);
+            WdfRequestCompleteWithInformation(writeReq, STATUS_SUCCESS, sizeof(*bytesWritten));
+        } else {
+            KdPrint(("VBTH: IOCTL 0x%08X -> 0x%08X\n", IOCTL_BTHX_WRITE_HCI, status));
+            WdfRequestComplete(bridgeReq, status);
+            WdfRequestComplete(writeReq, status);
+        }
+    }
 }
 
 //
@@ -325,17 +415,12 @@ VOID VirtualBthEvtIoDeviceControl(
         }
 
         case IOCTL_BTHX_WRITE_HCI: {
-            // BthPort -> phone: hand the packet to the bridge's pending READ
+            // BthPort -> phone: queue until the bridge posts a READ.
             WDFMEMORY inMemory = NULL;
-            WDFMEMORY outMemory = NULL;
             PBTHX_HCI_READ_WRITE_CONTEXT inCtx = NULL;
-            PULONG bytesWritten = NULL;
             size_t inSize = 0;
-            size_t outSize = 0;
-            ULONG payloadLen;
-            UCHAR packetType;
 
-            if (OutputBufferLength < sizeof(*bytesWritten)) {
+            if (OutputBufferLength < sizeof(ULONG)) {
                 status = STATUS_BUFFER_TOO_SMALL;
                 break;
             }
@@ -346,22 +431,14 @@ VOID VirtualBthEvtIoDeviceControl(
                 if (inSize < HCI_HDR_SIZE) status = STATUS_BUFFER_TOO_SMALL;
             }
             if (NT_SUCCESS(status)) {
-                status = WdfRequestRetrieveOutputMemory(Request, &outMemory);
+                if (inCtx->DataLen > inSize - HCI_HDR_SIZE)
+                    status = STATUS_BUFFER_TOO_SMALL;
             }
             if (NT_SUCCESS(status)) {
-                bytesWritten = (PULONG)WdfMemoryGetBuffer(outMemory, &outSize);
-                if (outSize < sizeof(*bytesWritten)) {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                } else if (inCtx->DataLen > inSize - HCI_HDR_SIZE) {
-                    status = STATUS_BUFFER_TOO_SMALL;
-                } else {
-                    payloadLen = inCtx->DataLen;
-                    packetType = inCtx->Type;
-                    status = DeliverPacket(FALSE, packetType, inCtx->Data, payloadLen);
-                    if (NT_SUCCESS(status)) {
-                        *bytesWritten = payloadLen;
-                        bytesReturned = sizeof(*bytesWritten);
-                    }
+                status = WdfRequestForwardToIoQueue(Request, devCtx->BthWriteQueue);
+                if (NT_SUCCESS(status)) {
+                    DeliverQueuedWrites();
+                    return;
                 }
             }
             break;
@@ -392,7 +469,10 @@ VOID VirtualBthEvtIoDeviceControl(
                     }
                     if (NT_SUCCESS(status)) {
                         status = WdfRequestForwardToIoQueue(Request, readQueue);
-                        if (NT_SUCCESS(status)) return;
+                        if (NT_SUCCESS(status)) {
+                            DeliverQueuedWrites();
+                            return;
+                        }
                     }
                 }
             }
@@ -404,6 +484,7 @@ VOID VirtualBthEvtIoDeviceControl(
             break;
     }
 
+    KdPrint(("VBTH: IOCTL 0x%08X -> 0x%08X\n", IoControlCode, status));
     WdfRequestCompleteWithInformation(Request, status, bytesReturned);
 }
 
@@ -437,6 +518,7 @@ VOID BridgeEvtIoDeviceControl(
             } else {
                 status = WdfRequestForwardToIoQueue(Request, q);
                 if (NT_SUCCESS(status)) {
+                    DeliverQueuedWrites();
                     return;
                 }
             }
@@ -451,6 +533,7 @@ VOID BridgeEvtIoDeviceControl(
                 status = STATUS_BUFFER_TOO_SMALL;
             } else {
                 status = DeliverPacket(TRUE, inCtx->Type, inCtx->Data, inCtx->DataLen);
+                KdPrint(("VBTH: bridge DeliverPacket -> 0x%08X\n", status));
             }
         }
     } else if (IoControlCode == IOCTL_VBTH_BRIDGE_ENABLE_RADIO) {
@@ -576,11 +659,15 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     status = WdfIoQueueCreate(device, &queueCfg, &qattrs, &devCtx->BthAclReadQueue);
     if (!NT_SUCCESS(status)) return status;
 
+    status = WdfIoQueueCreate(device, &queueCfg, &qattrs, &devCtx->BthWriteQueue);
+    if (!NT_SUCCESS(status)) return status;
+
     WdfSpinLockAcquire(g_Vbth.Lock);
     g_Vbth.MainDevice = device;
     g_Vbth.ChildList = WdfFdoGetDefaultChildList(device);
     g_Vbth.BthEventReadQueue = devCtx->BthEventReadQueue;
     g_Vbth.BthAclReadQueue = devCtx->BthAclReadQueue;
+    g_Vbth.BthWriteQueue = devCtx->BthWriteQueue;
     WdfSpinLockRelease(g_Vbth.Lock);
 
     return STATUS_SUCCESS;

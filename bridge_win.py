@@ -116,12 +116,12 @@ def win_to_phone(h_read, conn, stop_event):
                 data_len, pkt_type = struct.unpack_from("<IB", raw)
                 payload = raw[5:5 + data_len]
 
-                # BTHX packet types are enum values (command=0, ACL=1),
-                # while the phone UART uses H4 type bytes (command=1, ACL=2).
-                h4_type = {0: 0x01, 1: 0x02}.get(pkt_type)
-                if h4_type is None:
-                    logger.error("Unexpected BTHX write packet type %d", pkt_type)
+                # BTHX packet types use the same values as H4 packet types.
+                # Preserve the type byte when forwarding to the phone.
+                if pkt_type not in (0x01, 0x02):
+                    logger.error("Unexpected HCI write packet type %d", pkt_type)
                     break
+                h4_type = pkt_type
 
                 if h4_type == 0x01 and len(payload) >= 3:
                     opcode = struct.unpack_from("<H", payload)[0]
@@ -151,21 +151,21 @@ def phone_to_win(h_write, conn, stop_event):
                 pkt_type = recv_exact(conn, 1)[0]
                 payload = b""
 
-                if pkt_type == 0x04:  # H4 Event -> BTHX HciPacketEvent (2)
+                if pkt_type == 0x04:  # H4 Event -> BTHX HciPacketEvent (4)
                     hdr = recv_exact(conn, 2)
                     payload = hdr + recv_exact(conn, hdr[1])
-                    bthx_type = 2
+                    bthx_type = pkt_type
                     logger.info("Phone HCI event 0x%02X -> Windows", payload[0])
                 elif pkt_type == 0x02:  # ACL
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])
-                    bthx_type = 1  # H4 ACL -> BTHX HciPacketAclData
+                    bthx_type = pkt_type
                     logger.debug("Phone HCI ACL packet -> Windows (%d bytes)", len(payload))
                 else:
                     logger.warning(f"Unknown H4 packet type 0x{pkt_type:02x}")
                     break
 
-                # The driver API uses BTHX enum values, not the H4 byte.
+                # BTHX packet types match H4 packet type bytes (event=4, ACL=2).
                 ctx = struct.pack("<IB", len(payload), bthx_type) + payload
                 write_with_retry(h_write, ctx)
             except Exception as e:

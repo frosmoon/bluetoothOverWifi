@@ -13,9 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
-// Standard Android bluedroid bt_vendor_lib.h ABI (32-bit ARM)
 typedef enum {
     BT_VND_OP_POWER_CTRL,
     BT_VND_OP_FW_CFG,
@@ -192,10 +192,14 @@ int main(int argc, char** argv) {
     int fds[CH_MAX] = {-1, -1, -1, -1};
     int n_fds = vnd->op(BT_VND_OP_USERIAL_OPEN, fds);
     printf("USERIAL_OPEN ret=%d fds=[%d, %d, %d, %d]\n", n_fds, fds[0], fds[1], fds[2], fds[3]);
-    int fd_evt = fds[CH_CMD];
-    int fd_acl = fds[CH_ACL_IN] >= 0 ? fds[CH_ACL_IN] : fds[CH_ACL_OUT];
-    if (fd_evt < 0 || fd_acl < 0) {
-        fprintf(stderr, "Failed to open SMD channels (is Android BT turned OFF?)\n");
+
+    int fd_cmd     = fds[CH_CMD];
+    int fd_evt     = (fds[CH_EVT] >= 0) ? fds[CH_EVT] : fds[CH_CMD];
+    int fd_acl_out = (fds[CH_ACL_OUT] >= 0) ? fds[CH_ACL_OUT] : fds[CH_ACL_IN];
+    int fd_acl_in  = (fds[CH_ACL_IN] >= 0) ? fds[CH_ACL_IN] : fds[CH_ACL_OUT];
+
+    if (fd_cmd < 0 || fd_evt < 0 || fd_acl_out < 0 || fd_acl_in < 0) {
+        fprintf(stderr, "Failed to open SMD channels (turn Android Bluetooth OFF first)\n");
         return 1;
     }
 
@@ -214,28 +218,28 @@ int main(int argc, char** argv) {
     printf("Connected to %s:%d\n", host, port);
 
     struct pollfd pfds[3] = {
-        { .fd = sock,   .events = POLLIN },
-        { .fd = fd_evt, .events = POLLIN },
-        { .fd = fd_acl, .events = POLLIN },
+        { .fd = sock,      .events = POLLIN },
+        { .fd = fd_evt,    .events = POLLIN },
+        { .fd = fd_acl_in, .events = POLLIN },
     };
 
     uint8_t pkt[4096];
     while (poll(pfds, 3, -1) > 0) {
-        // 1. Windows -> Phone (H4 framed: [type][header][payload])
+        // Windows -> Phone (strip 1-byte H4 header for SMD channels)
         if (pfds[0].revents & POLLIN) {
             uint8_t ptype = 0;
             if (read_exact(sock, &ptype, 1) < 0) break;
-            if (ptype == 0x01) { // HCI Command -> /dev/smd3 (strip 0x01)
+            if (ptype == 0x01) {
                 if (read_exact(sock, pkt, 3) < 0) break;
                 uint8_t plen = pkt[2];
                 if (plen > 0 && read_exact(sock, pkt + 3, plen) < 0) break;
-                if (write(fd_evt, pkt, 3 + plen) < 0) perror("write smd3");
-            } else if (ptype == 0x02) { // HCI ACL -> /dev/smd2 (strip 0x02)
+                if (write(fd_cmd, pkt, 3 + plen) < 0) perror("write smd3");
+            } else if (ptype == 0x02) {
                 if (read_exact(sock, pkt, 4) < 0) break;
                 uint16_t plen = (uint16_t)(pkt[2] | (pkt[3] << 8));
                 if (plen + 4 > sizeof(pkt)) break;
                 if (plen > 0 && read_exact(sock, pkt + 4, plen) < 0) break;
-                if (write(fd_acl, pkt, 4 + plen) < 0) perror("write smd2");
+                if (write(fd_acl_out, pkt, 4 + plen) < 0) perror("write smd2");
             } else {
                 fprintf(stderr, "Unknown H4 type from PC: 0x%02x\n", ptype);
                 break;
@@ -243,17 +247,17 @@ int main(int argc, char** argv) {
         }
         if (pfds[0].revents & (POLLERR | POLLHUP)) break;
 
-        // 2. /dev/smd3 -> Windows (prepend 0x04 HCI Event)
+        // /dev/smd3 -> Windows (prepend 0x04 HCI Event)
         if (pfds[1].revents & POLLIN) {
             pkt[0] = 0x04;
             ssize_t n = read(fd_evt, pkt + 1, sizeof(pkt) - 1);
             if (n > 0 && write_all(sock, pkt, (size_t)n + 1) < 0) break;
         }
 
-        // 3. /dev/smd2 -> Windows (prepend 0x02 HCI ACL)
+        // /dev/smd2 -> Windows (prepend 0x02 HCI ACL)
         if (pfds[2].revents & POLLIN) {
             pkt[0] = 0x02;
-            ssize_t n = read(fd_acl, pkt + 1, sizeof(pkt) - 1);
+            ssize_t n = read(fd_acl_in, pkt + 1, sizeof(pkt) - 1);
             if (n > 0 && write_all(sock, pkt, (size_t)n + 1) < 0) break;
         }
     }

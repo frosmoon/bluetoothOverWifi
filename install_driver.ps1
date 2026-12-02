@@ -12,9 +12,16 @@ if (-not $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Adm
     exit 1
 }
 
-# --- Resolve INF (try cwd, then script folder) ---
+# --- Resolve INF (prefer the package beside this installer) ---
 $FullInfPath = $null
-foreach ($candidate in @($InfPath, (Join-Path $PSScriptRoot $InfPath))) {
+$candidates = @()
+if ([System.IO.Path]::IsPathRooted($InfPath)) {
+    $candidates += $InfPath
+} else {
+    $candidates += (Join-Path $PSScriptRoot $InfPath)
+    $candidates += (Join-Path (Get-Location).Path $InfPath)
+}
+foreach ($candidate in $candidates) {
     if ($candidate -and (Test-Path -LiteralPath $candidate)) {
         $FullInfPath = (Resolve-Path -LiteralPath $candidate).Path
         break
@@ -23,6 +30,11 @@ foreach ($candidate in @($InfPath, (Join-Path $PSScriptRoot $InfPath))) {
 if (-not $FullInfPath) {
     Write-Host "Cannot find INF file: $InfPath" -ForegroundColor Red
     exit 1
+}
+
+$SysPath = Join-Path (Split-Path -Parent $FullInfPath) 'VirtualBth.sys'
+if (-not (Test-Path -LiteralPath $SysPath)) {
+    throw "Driver binary is missing beside the selected INF: $SysPath. Build the package first and run this installer from its package folder."
 }
 
 # Remove any previous root-enumerated adapter instances from this project so

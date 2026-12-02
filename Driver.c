@@ -124,8 +124,7 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     status = WdfPdoInitAddDeviceText(ChildInit, &deviceText, &deviceText, 0x0409);
     if (!NT_SUCCESS(status)) return status;
     WdfPdoInitSetDefaultLocale(ChildInit, 0x0409);
-    status = WdfPdoInitAllowForwardingRequestToParent(ChildInit);
-    if (!NT_SUCCESS(status)) return status;
+    WdfPdoInitAllowForwardingRequestToParent(ChildInit);
 
     status = WdfDeviceCreate(&ChildInit, WDF_NO_OBJECT_ATTRIBUTES, &child);
     if (!NT_SUCCESS(status)) return status;

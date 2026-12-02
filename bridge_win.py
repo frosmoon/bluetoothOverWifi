@@ -98,6 +98,120 @@ def recv_exact(sock, count):
     return bytes(data)
 
 
+def format_bd_addr(raw):
+    return ":".join(f"{byte:02X}" for byte in reversed(raw))
+
+
+def ad_name(data):
+    """Return a local name from Bluetooth advertising data, if present."""
+    offset = 0
+    while offset < len(data):
+        field_len = data[offset]
+        if field_len == 0:
+            break
+        end = offset + 1 + field_len
+        if end > len(data) or field_len < 1:
+            break
+        field_type = data[offset + 1]
+        if field_type in (0x08, 0x09):
+            return data[offset + 2:end].decode("utf-8", errors="replace")
+        offset = end
+    return None
+
+
+def log_hci_event(payload):
+    """Log discovery event contents so empty/unnamed reports are distinguishable."""
+    if not payload:
+        logger.info("Phone HCI event with empty payload")
+        return
+
+    event_code = payload[0]
+    if event_code == 0x3E and len(payload) >= 3:
+        subevent = payload[2]
+        logger.info("Phone LE Meta Event subevent 0x%02X", subevent)
+
+        # LE Advertising Report: each entry is event type, address type,
+        # address, data length, data, and RSSI.
+        if subevent == 0x02 and len(payload) >= 4:
+            count = payload[3]
+            offset = 4
+            for _ in range(count):
+                if offset + 9 > len(payload):
+                    logger.warning("Truncated LE advertising report (%d bytes)", len(payload))
+                    break
+                event_type = payload[offset]
+                address_type = payload[offset + 1]
+                address = format_bd_addr(payload[offset + 2:offset + 8])
+                data_len = payload[offset + 8]
+                offset += 9
+                if offset + data_len + 1 > len(payload):
+                    logger.warning("Truncated LE advertising data for %s", address)
+                    break
+                data = payload[offset:offset + data_len]
+                rssi = struct.unpack_from("b", payload, offset + data_len)[0]
+                offset += data_len + 1
+                name = ad_name(data)
+                logger.info(
+                    "LE device %s addr_type=%d event_type=%d RSSI=%d dBm name=%r",
+                    address, address_type, event_type, rssi, name,
+                )
+
+        # LE Extended Advertising Report has a 24-byte fixed entry header,
+        # followed by the advertising data.
+        elif subevent == 0x0D and len(payload) >= 4:
+            count = payload[3]
+            offset = 4
+            for _ in range(count):
+                if offset + 24 > len(payload):
+                    logger.warning("Truncated LE extended advertising report (%d bytes)", len(payload))
+                    break
+                event_type = struct.unpack_from("<H", payload, offset)[0]
+                address_type = payload[offset + 2]
+                address = format_bd_addr(payload[offset + 3:offset + 9])
+                rssi = struct.unpack_from("b", payload, offset + 13)[0]
+                data_len = payload[offset + 23]
+                offset += 24
+                if offset + data_len > len(payload):
+                    logger.warning("Truncated extended advertising data for %s", address)
+                    break
+                name = ad_name(payload[offset:offset + data_len])
+                offset += data_len
+                logger.info(
+                    "LE extended device %s addr_type=%d event_type=0x%04X RSSI=%d dBm name=%r",
+                    address, address_type, event_type, rssi, name,
+                )
+        return
+
+    if event_code in (0x02, 0x22) and len(payload) >= 3:
+        count = payload[2]
+        entry_size = 13 if event_code == 0x02 else 14
+        offset = 3
+        for _ in range(count):
+            if offset + entry_size > len(payload):
+                logger.warning("Truncated classic inquiry result (%d bytes)", len(payload))
+                break
+            address = format_bd_addr(payload[offset:offset + 6])
+            if event_code == 0x02:
+                device_class = payload[offset + 8:offset + 11]
+                rssi = None
+            else:
+                device_class = payload[offset + 8:offset + 11]
+                rssi = struct.unpack_from("b", payload, offset + 13)[0]
+            logger.info("Classic inquiry device %s class=%s RSSI=%s",
+                        address, device_class[::-1].hex(":"), rssi)
+            offset += entry_size
+        return
+
+    if event_code == 0x07 and len(payload) >= 9:
+        status = payload[2]
+        address = format_bd_addr(payload[3:9])
+        name = payload[9:].split(b"\0", 1)[0].decode("utf-8", errors="replace")
+        logger.info("Remote name complete status=0x%02X %s name=%r", status, address, name)
+        return
+
+    logger.info("Phone HCI event 0x%02X (%d parameter bytes)", event_code, len(payload) - 2)
+
+
 def win_to_phone(h_read, conn, stop_event):
     logger.info("Started Windows -> Phone thread")
     try:
@@ -155,7 +269,7 @@ def phone_to_win(h_write, conn, stop_event):
                     hdr = recv_exact(conn, 2)
                     payload = hdr + recv_exact(conn, hdr[1])
                     bthx_type = pkt_type
-                    logger.info("Phone HCI event 0x%02X -> Windows", payload[0])
+                    log_hci_event(payload)
                 elif pkt_type == 0x02:  # ACL
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])

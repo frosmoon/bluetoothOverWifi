@@ -116,9 +116,15 @@ def win_to_phone(h_read, conn, stop_event):
                 data_len, pkt_type = struct.unpack_from("<IB", raw)
                 payload = raw[5:5 + data_len]
 
-                # Send H4 packet: [type][payload]
+                # BTHX packet types are enum values (command=0, ACL=1),
+                # while the phone UART uses H4 type bytes (command=1, ACL=2).
+                h4_type = {0: 0x01, 1: 0x02}.get(pkt_type)
+                if h4_type is None:
+                    logger.error("Unexpected BTHX write packet type %d", pkt_type)
+                    break
+
                 try:
-                    conn.sendall(bytes((pkt_type,)) + payload)
+                    conn.sendall(bytes((h4_type,)) + payload)
                 except Exception as e:
                     if not stop_event.is_set():
                         logger.error("Phone socket send failed: %s", e)
@@ -139,21 +145,20 @@ def phone_to_win(h_write, conn, stop_event):
                 pkt_type = recv_exact(conn, 1)[0]
                 payload = b""
 
-                if pkt_type == 0x04:  # Event
+                if pkt_type == 0x04:  # H4 Event -> BTHX HciPacketEvent (2)
                     hdr = recv_exact(conn, 2)
                     payload = hdr + recv_exact(conn, hdr[1])
+                    bthx_type = 2
                 elif pkt_type == 0x02:  # ACL
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])
-                elif pkt_type == 0x01:  # Command (unlikely from phone, but for completeness)
-                    hdr = recv_exact(conn, 3)
-                    payload = hdr + recv_exact(conn, hdr[2])
+                    bthx_type = 1  # H4 ACL -> BTHX HciPacketAclData
                 else:
                     logger.warning(f"Unknown H4 packet type 0x{pkt_type:02x}")
-                    continue
+                    break
 
-                # Wrap in driver context and send
-                ctx = struct.pack("<IB", len(payload), pkt_type) + payload
+                # The driver API uses BTHX enum values, not the H4 byte.
+                ctx = struct.pack("<IB", len(payload), bthx_type) + payload
                 write_with_retry(h_write, ctx)
             except Exception as e:
                 if not stop_event.is_set():

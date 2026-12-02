@@ -31,8 +31,8 @@ Write-Host "   Bluetooth Over Wifi - PC Bridge" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "1. Ensure the driver is installed (run .\install_driver.ps1)"
 Write-Host "2. On your phone (rooted, in Termux):"
-Write-Host "   $ gcc phone_bridge.c -o phone_bridge -lbluetooth"
-Write-Host "   $ sudo ./phone_bridge $ip 9000"
+Write-Host "   $ clang huawei_bt_bridge.c -o huawei_bt_bridge -ldl -lpthread"
+Write-Host "   # su -c 'LD_LIBRARY_PATH=/vendor/lib:/vendor/lib/hw:/system/lib:/system/lib/hw ./huawei_bt_bridge $ip 9000'"
 Write-Host "========================================"
 Write-Host "Waiting for phone connection on $ip`:9000..."
 

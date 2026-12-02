@@ -1,53 +1,51 @@
-# Bluetooth Over Wifi (Production-Ready)
+# Bluetooth over Wi-Fi
 
-This project allows you to use a rooted Android phone as a virtual Bluetooth adapter for your Windows PC over Wi-Fi or Ethernet.
+This is an experimental Bluetooth HCI bridge. A rooted Android phone supplies the Bluetooth controller; Windows loads a KMDF bus driver and talks to the phone over TCP. The Windows radio child is created after the phone connects to the bridge.
 
-## Features
-- **No PC Bluetooth Hardware Required**: Uses your phone's Bluetooth controller.
-- **Ethernet-to-Wifi Support**: Works as long as the PC and Phone can see each other on the network.
-- **Minimal Setup**: Includes a script to install the driver without complex tools.
+## Windows
 
-## Prerequisites
-1.  **Windows PC**: Windows 10/11 with `Testsigning` enabled (for the unsigned driver).
-    - Run in Admin PowerShell: `bcdedit /set testsigning on` and reboot.
-2.  **Rooted Android Phone**: With Termux installed.
-3.  **Visual Studio**: To build the `VirtualBth.sys` driver if you haven't already.
+1. Install the Windows Driver Kit and Visual Studio C++ build tools.
+2. In an Administrator PowerShell opened in this project, build and sign the driver package:
 
-## Setup Instructions
+   ```powershell
+   .\build_driver.ps1
+   ```
 
-### 1. Build and Install the Driver (PC)
-1.  Open `VirtualBth.sln` in Visual Studio and build for `x64` (Release).
-2.  Copy `VirtualBth.sys`, `VirtualBth.inf`, and `VirtualBth.cat` (if generated) to a folder.
-3.  Open Admin PowerShell in that folder and run:
-    ```powershell
-    .\install_driver.ps1
-    ```
+3. Install or replace the driver from the generated package:
 
-### 2. Start the Windows Bridge (PC)
-Run the bridge script. It will automatically add a firewall rule and show you your PC's IP.
-```powershell
-.\start_bridge.ps1
+   ```powershell
+   cd .\pkg
+   .\install_driver.ps1
+   cd ..
+   ```
+
+   Windows may request a restart after installing the test-signed driver. Restart before continuing if it does.
+4. Start the PC bridge:
+
+   ```powershell
+   .\start_bridge.ps1
+   ```
+
+   It prints the PC address to use from the phone and listens on TCP port 9000.
+
+## Rooted Android phone
+
+In Termux, compile the included phone bridge:
+
+```sh
+clang huawei_bt_bridge.c -o huawei_bt_bridge -ldl -lpthread
 ```
 
-### 3. Start the Phone Server (Phone)
-1.  Install dependencies in Termux:
-    ```bash
-    pkg install clang bluez make
-    ```
-2.  Compile the server:
-    ```bash
-    gcc phone_bridge.c -o phone_bridge -lbluetooth
-    ```
-3.  Stop the native Bluetooth stack (as root):
-    ```bash
-    sudo hciconfig hci0 down
-    ```
-4.  Run the bridge (use the IP shown in `start_bridge.ps1`):
-    ```bash
-    sudo ./phone_bridge <PC_IP> 9000
-    ```
+With the Windows bridge running, start it as root using the PC IP shown by `start_bridge.ps1`:
 
-## Troubleshooting
-- **Driver not loading**: Ensure `testsigning` is ON and you rebooted.
-- **Connection failed**: Check if you can `ping <PC_IP>` from Termux.
-- **HCI error**: Ensure `hciconfig hci0 down` was run as root on the phone before starting `phone_bridge`.
+```sh
+su -c 'LD_LIBRARY_PATH=/vendor/lib:/vendor/lib/hw:/system/lib:/system/lib/hw ./huawei_bt_bridge PC_IP 9000'
+```
+
+The phone bridge opens the Huawei vendor Bluetooth library/UART, loads controller firmware, then connects to Windows. Once connected, Windows should enumerate the virtual radio and begin HCI initialization. Pairing and discovery only work after that initialization succeeds.
+
+## Known limits
+
+- This is experimental and currently targeted at a rooted Huawei phone with the expected HiSilicon vendor library and UART.
+- The driver has not been built or run on Windows in this development environment. The actual Windows WDK build and Device Manager status are required to validate it.
+- `pc.py` and `driver_wifi_pipe.py` are an older serial-port bridge using a different length-prefixed protocol; they are not used by this setup.

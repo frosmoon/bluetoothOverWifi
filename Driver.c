@@ -131,6 +131,8 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     if (!NT_SUCCESS(status)) return status;
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
+    // The Bluetooth core queries version/capabilities before this PDO starts.
+    queueCfg.PowerManaged = WdfFalse;
     queueCfg.EvtIoDeviceControl = VirtualBthEvtChildIoDeviceControl;
     status = WdfIoQueueCreate(child, &queueCfg, WDF_NO_OBJECT_ATTRIBUTES, NULL);
     if (!NT_SUCCESS(status)) return status;
@@ -341,16 +343,18 @@ VOID VirtualBthEvtIoDeviceControl(
             // BthPort specifies which packet class it is waiting for.
             WDFMEMORY inMemory = NULL;
             size_t inSize = 0;
-            BTHX_HCI_PACKET_TYPE packetType;
+            UCHAR packetType;
             WDFQUEUE readQueue = NULL;
 
             status = WdfRequestRetrieveInputMemory(Request, &inMemory);
             if (NT_SUCCESS(status)) {
                 PVOID inBuffer = WdfMemoryGetBuffer(inMemory, &inSize);
-                if (inSize < sizeof(packetType)) {
+                if (inSize < sizeof(UCHAR)) {
                     status = STATUS_BUFFER_TOO_SMALL;
                 } else {
-                    packetType = *(PBTHX_HCI_PACKET_TYPE)inBuffer;
+                    // BTHX specifies this input as a UCHAR, even though the
+                    // packet type constants are declared as a C enum.
+                    packetType = *(PUCHAR)inBuffer;
                     if (packetType == HciPacketEvent) {
                         readQueue = devCtx->BthEventReadQueue;
                     } else if (packetType == HciPacketAclData) {
@@ -516,7 +520,7 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
         return STATUS_DEVICE_ALREADY_ATTACHED;
     }
 
-    WDF_CHILD_LIST_CONFIG_INIT(&childListCfg, sizeof(childDesc), VirtualBthEvtChildListCreateDevice);
+    WDF_CHILD_LIST_CONFIG_INIT(&childListCfg, sizeof(VBTH_CHILD_DESCRIPTION), VirtualBthEvtChildListCreateDevice);
     WdfFdoInitSetDefaultChildListConfig(DeviceInit, &childListCfg, WDF_NO_OBJECT_ATTRIBUTES);
 
     // This root-enumerated device is the bus FDO. Windows' Bluetooth stack

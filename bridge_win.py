@@ -22,6 +22,7 @@ OPEN_EXISTING = 3
 # IOCTLs from Driver.c
 IOCTL_VBTH_BRIDGE_READ = (0x8000 << 16) | (0x801 << 2)
 IOCTL_VBTH_BRIDGE_WRITE = (0x8000 << 16) | (0x802 << 2)
+IOCTL_VBTH_BRIDGE_ENABLE_RADIO = (0x8000 << 16) | (0x803 << 2)
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -190,6 +191,15 @@ def main():
 
             t1.start()
             t2.start()
+
+            # Let the Windows-to-phone thread park a bridge READ before the
+            # Bluetooth child is enumerated and Windows starts HCI traffic.
+            time.sleep(0.1)
+            try:
+                ioctl(h_write, IOCTL_VBTH_BRIDGE_ENABLE_RADIO, struct.pack("<I", 1), out_size=0)
+            except Exception as e:
+                logger.error("Failed to activate the virtual Bluetooth radio: %s", e)
+                stop_event.set()
 
             while not stop_event.wait(1):
                 pass

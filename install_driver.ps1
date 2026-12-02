@@ -90,7 +90,7 @@ if (-not ("VBthSetupApi2" -as [type])) { Add-Type -TypeDefinition $Source }
 
 function Get-Win32Err { [System.Runtime.InteropServices.Marshal]::GetLastWin32Error() }
 
-$ClassGuid  = [Guid]"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}"   # Bluetooth class
+$ClassGuid  = [Guid]"{4d36e97d-e325-11ce-bfc1-08002be10318}"   # System class: this is the bus FDO
 $HardwareId = "Root\VirtualBth"
 
 Write-Host "Creating root-enumerated device '$HardwareId'..."

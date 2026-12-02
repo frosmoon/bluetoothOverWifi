@@ -1,7 +1,7 @@
 [Version]
 Signature   = "$WINDOWS NT$"
-Class       = Bluetooth
-ClassGuid   = {e0cbf06c-cd8b-4647-bb8a-263b43f0f974}
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 DriverVer   = 11/15/2026,1.0.0.0
 CatalogFile = VirtualBth.cat
@@ -48,5 +48,5 @@ KmdfLibraryVersion = 1.33
 SPSVCINST_ASSOCSERVICE = 0x00000002
 ManufacturerName       = "VirtualBth"
 DiskName               = "VirtualBth Installation Disk"
-DeviceDesc             = "Virtual Wi-Fi Bluetooth Transport Adapter"
-ServiceDesc            = "VirtualBth KMDF Transport Service"
+DeviceDesc             = "Virtual Bluetooth HCI Bus"
+ServiceDesc            = "VirtualBth KMDF Bus Service"

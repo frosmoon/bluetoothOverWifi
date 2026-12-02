@@ -107,6 +107,8 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     UNICODE_STRING deviceText = RTL_CONSTANT_STRING(L"Virtual Bluetooth Radio");
     WDFDEVICE child;
     WDF_IO_QUEUE_CONFIG queueCfg;
+    WDF_DEVICE_PNP_CAPABILITIES pnpCaps;
+    WDF_DEVICE_POWER_CAPABILITIES powerCaps;
     NTSTATUS status;
 
     UNREFERENCED_PARAMETER(IdentificationDescription);
@@ -120,7 +122,9 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
     status = WdfPdoInitAddCompatibleID(ChildInit, &compatibleId);
     if (!NT_SUCCESS(status)) return status;
 
-    WdfDeviceInitSetDeviceType(ChildInit, FILE_DEVICE_BLUETOOTH);
+    // The Microsoft Bluetooth serial bus sample creates the function PDO as
+    // a bus-extender device and identifies it through MS_BTHX_BTHMINI.
+    WdfDeviceInitSetDeviceType(ChildInit, FILE_DEVICE_BUS_EXTENDER);
     status = WdfPdoInitAddDeviceText(ChildInit, &deviceText, &deviceText, 0x0409);
     if (!NT_SUCCESS(status)) return status;
     WdfPdoInitSetDefaultLocale(ChildInit, 0x0409);
@@ -128,6 +132,31 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
 
     status = WdfDeviceCreate(&ChildInit, WDF_NO_OBJECT_ATTRIBUTES, &child);
     if (!NT_SUCCESS(status)) return status;
+
+    WDF_DEVICE_PNP_CAPABILITIES_INIT(&pnpCaps);
+    pnpCaps.Removable = WdfFalse;
+    pnpCaps.SurpriseRemovalOK = WdfTrue;
+    pnpCaps.Address = 1;
+    pnpCaps.UINumber = 1;
+    WdfDeviceSetPnpCapabilities(child, &pnpCaps);
+
+    // This transport has no suspend/wake implementation. Keep the radio in
+    // D0 while Windows is working and report D3 for system sleep/shutdown.
+    WDF_DEVICE_POWER_CAPABILITIES_INIT(&powerCaps);
+    powerCaps.DeviceD1 = WdfFalse;
+    powerCaps.DeviceD2 = WdfFalse;
+    powerCaps.WakeFromD0 = WdfFalse;
+    powerCaps.WakeFromD1 = WdfFalse;
+    powerCaps.WakeFromD2 = WdfFalse;
+    powerCaps.WakeFromD3 = WdfFalse;
+    powerCaps.DeviceWake = PowerDeviceUnspecified;
+    powerCaps.DeviceState[PowerSystemWorking] = PowerDeviceD0;
+    powerCaps.DeviceState[PowerSystemSleeping1] = PowerDeviceD3;
+    powerCaps.DeviceState[PowerSystemSleeping2] = PowerDeviceD3;
+    powerCaps.DeviceState[PowerSystemSleeping3] = PowerDeviceD3;
+    powerCaps.DeviceState[PowerSystemHibernate] = PowerDeviceD3;
+    powerCaps.DeviceState[PowerSystemShutdown] = PowerDeviceD3;
+    WdfDeviceSetPowerCapabilities(child, &powerCaps);
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&queueCfg, WdfIoQueueDispatchParallel);
     // The Bluetooth core queries version/capabilities before this PDO starts.

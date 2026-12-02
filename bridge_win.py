@@ -123,6 +123,12 @@ def win_to_phone(h_read, conn, stop_event):
                     logger.error("Unexpected BTHX write packet type %d", pkt_type)
                     break
 
+                if h4_type == 0x01 and len(payload) >= 3:
+                    opcode = struct.unpack_from("<H", payload)[0]
+                    logger.info("Windows HCI command 0x%04X -> phone", opcode)
+                elif h4_type == 0x02:
+                    logger.debug("Windows HCI ACL packet -> phone (%d bytes)", len(payload))
+
                 try:
                     conn.sendall(bytes((h4_type,)) + payload)
                 except Exception as e:
@@ -149,10 +155,12 @@ def phone_to_win(h_write, conn, stop_event):
                     hdr = recv_exact(conn, 2)
                     payload = hdr + recv_exact(conn, hdr[1])
                     bthx_type = 2
+                    logger.info("Phone HCI event 0x%02X -> Windows", payload[0])
                 elif pkt_type == 0x02:  # ACL
                     hdr = recv_exact(conn, 4)
                     payload = hdr + recv_exact(conn, struct.unpack_from("<H", hdr, 2)[0])
                     bthx_type = 1  # H4 ACL -> BTHX HciPacketAclData
+                    logger.debug("Phone HCI ACL packet -> Windows (%d bytes)", len(payload))
                 else:
                     logger.warning(f"Unknown H4 packet type 0x{pkt_type:02x}")
                     break

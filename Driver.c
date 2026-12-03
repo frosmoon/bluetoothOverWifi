@@ -43,11 +43,12 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
 // Driver-wide state shared between the PnP device and the control device.
 // The control device lives for the whole driver lifetime, the PnP device can
 // come and go, so neither side may keep raw pointers into the other.
-// Everything here is protected by Lock and cleared by the owners' cleanup callbacks.
+// Everything here is protected by Lock and cleared by the corresponding cleanup/unload callbacks.
 //
 static struct {
     WDFSPINLOCK Lock;
     WDFDEVICE   MainDevice;       // NULL when no PnP device is present
+    WDFDEVICE   ControlDevice;    // deleted by the driver unload callback
     WDFCHILDLIST ChildList;        // Bluetooth PDO is added after phone connection
     WDFQUEUE    BthEventReadQueue;// owned by MainDevice
     WDFQUEUE    BthAclReadQueue;  // owned by MainDevice
@@ -69,6 +70,7 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BridgeEvtIoDeviceControl;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP MainDeviceCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP BthQueueCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP BridgeQueueCleanup;
+EVT_WDF_DRIVER_UNLOAD VirtualBthEvtDriverUnload;
 EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE QueueEvtIoCanceledOnQueue;
 EVT_WDF_FILE_CLEANUP BridgeEvtFileCleanup;
 EVT_WDF_DEVICE_RELEASE_HARDWARE MainDeviceReleaseHardware;
@@ -203,11 +205,15 @@ static VOID DeliverQueuedIncoming(VOID)
 
 static VOID PurgeBridgeReadQueue(VOID)
 {
+    WDFDEVICE controlDevice;
     WDFQUEUE queue;
     WdfSpinLockAcquire(g_Vbth.Lock);
-    queue = g_Vbth.BridgeReadQueue;
+    controlDevice = g_Vbth.ControlDevice;
+    if (controlDevice != NULL) WdfObjectReference(controlDevice);
+    queue = (controlDevice != NULL) ? g_Vbth.BridgeReadQueue : NULL;
     WdfSpinLockRelease(g_Vbth.Lock);
     if (queue != NULL) WdfIoQueuePurgeSynchronously(queue);
+    if (controlDevice != NULL) WdfObjectDereference(controlDevice);
 }
 
 static VOID PurgeBthQueues(PDEVICE_CONTEXT devCtx)
@@ -247,18 +253,44 @@ NTSTATUS MainDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTrans
 
 static NTSTATUS SetRadioPresent(VOID)
 {
+    WDFDEVICE mainDevice;
+    WDFDEVICE controlDevice;
     WDFCHILDLIST childList;
+    WDFQUEUE bridgeQueue;
+    PDEVICE_CONTEXT devCtx;
     VBTH_CHILD_DESCRIPTION childDesc;
+    NTSTATUS status;
 
     WdfSpinLockAcquire(g_Vbth.Lock);
+    mainDevice = g_Vbth.MainDevice;
+    if (mainDevice != NULL) WdfObjectReference(mainDevice);
+    controlDevice = g_Vbth.ControlDevice;
+    if (controlDevice != NULL) WdfObjectReference(controlDevice);
     childList = g_Vbth.ChildList;
+    bridgeQueue = g_Vbth.BridgeReadQueue;
+    devCtx = (mainDevice != NULL) ? GetDeviceContext(mainDevice) : NULL;
     WdfSpinLockRelease(g_Vbth.Lock);
-    if (childList == NULL) return STATUS_DEVICE_NOT_CONNECTED;
+    if (mainDevice == NULL || childList == NULL || controlDevice == NULL || devCtx == NULL) {
+        if (controlDevice != NULL) WdfObjectDereference(controlDevice);
+        if (mainDevice != NULL) WdfObjectDereference(mainDevice);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
+
+    // PurgeSynchronously leaves each queue stopped. Restart them before
+    // reporting the child present so BthPort and the bridge can post I/O.
+    WdfIoQueueStart(devCtx->BthEventReadQueue);
+    WdfIoQueueStart(devCtx->BthAclReadQueue);
+    WdfIoQueueStart(devCtx->BthWriteQueue);
+    if (bridgeQueue != NULL) WdfIoQueueStart(bridgeQueue);
 
     RtlZeroMemory(&childDesc, sizeof(childDesc));
     WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&childDesc.Header, sizeof(childDesc));
     childDesc.Instance = 1;
-    return WdfChildListAddOrUpdateChildDescriptionAsPresent(childList, &childDesc.Header, NULL);
+    status = WdfChildListAddOrUpdateChildDescriptionAsPresent(
+        childList, &childDesc.Header, NULL);
+    WdfObjectDereference(controlDevice);
+    WdfObjectDereference(mainDevice);
+    return status;
 }
 
 static NTSTATUS SetRadioAbsent(VOID)
@@ -266,12 +298,17 @@ static NTSTATUS SetRadioAbsent(VOID)
     WDFCHILDLIST childList;
     WDFDEVICE mainDevice;
     VBTH_CHILD_DESCRIPTION childDesc;
+    NTSTATUS status;
 
     WdfSpinLockAcquire(g_Vbth.Lock);
     childList = g_Vbth.ChildList;
     mainDevice = g_Vbth.MainDevice;
+    if (mainDevice != NULL) WdfObjectReference(mainDevice);
     WdfSpinLockRelease(g_Vbth.Lock);
-    if (childList == NULL || mainDevice == NULL) return STATUS_DEVICE_NOT_CONNECTED;
+    if (childList == NULL || mainDevice == NULL) {
+        if (mainDevice != NULL) WdfObjectDereference(mainDevice);
+        return STATUS_DEVICE_NOT_CONNECTED;
+    }
 
     PurgeBridgeReadQueue();
     PurgeBthQueues(GetDeviceContext(mainDevice));
@@ -280,7 +317,9 @@ static NTSTATUS SetRadioAbsent(VOID)
     RtlZeroMemory(&childDesc, sizeof(childDesc));
     WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&childDesc.Header, sizeof(childDesc));
     childDesc.Instance = 1;
-    return WdfChildListUpdateChildDescriptionAsMissing(childList, &childDesc.Header);
+    status = WdfChildListUpdateChildDescriptionAsMissing(childList, &childDesc.Header);
+    WdfObjectDereference(mainDevice);
+    return status;
 }
 
 VOID VirtualBthEvtChildIoDeviceControl(
@@ -410,6 +449,22 @@ VOID BridgeQueueCleanup(WDFOBJECT Object)
         g_Vbth.BridgeReadQueue = NULL;
     }
     WdfSpinLockRelease(g_Vbth.Lock);
+}
+
+VOID VirtualBthEvtDriverUnload(WDFDRIVER Driver)
+{
+    WDFDEVICE controlDevice;
+    UNREFERENCED_PARAMETER(Driver);
+
+    controlDevice = NULL;
+    if (g_Vbth.Lock != NULL) {
+        WdfSpinLockAcquire(g_Vbth.Lock);
+        controlDevice = g_Vbth.ControlDevice;
+        g_Vbth.ControlDevice = NULL;
+        WdfSpinLockRelease(g_Vbth.Lock);
+    }
+
+    if (controlDevice != NULL) WdfObjectDelete(controlDevice);
 }
 
 // Pair queued BthPort writes with bridge reads. Both queues are manual and
@@ -765,6 +820,7 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
 
     WdfSpinLockAcquire(g_Vbth.Lock);
     g_Vbth.BridgeReadQueue = bridgeQueue;
+    g_Vbth.ControlDevice = ctrlDevice;
     WdfSpinLockRelease(g_Vbth.Lock);
 
     WdfControlFinishInitializing(ctrlDevice);
@@ -858,6 +914,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     NTSTATUS status;
 
     WDF_DRIVER_CONFIG_INIT(&config, VirtualBthEvtDeviceAdd);
+    config.EvtDriverUnload = VirtualBthEvtDriverUnload;
     status = WdfDriverCreate(DriverObject, RegistryPath, WDF_NO_OBJECT_ATTRIBUTES, &config, &driver);
     if (!NT_SUCCESS(status)) return status;
 

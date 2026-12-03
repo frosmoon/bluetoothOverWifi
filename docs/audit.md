@@ -12,6 +12,9 @@ This is a source review, not a runtime or Windows kernel verification. The chang
 - Cross-thread state used by the Huawei and J5 C bridges was declared `volatile`, which does not make concurrent access safe in C. Those stop/session flags are now atomic.
 - The Windows build script sorted WDK include versions as text and could pick an older kit. Its package INF also stayed pinned to KMDF 1.33 when the script selected a fallback KMDF version. The script now sorts numeric versions and writes the selected version into the generated package INF.
 - `start_bridge.ps1` previously selected the first non-loopback IPv4 address, which could be unreachable from the phone on multihomed PCs. It now accepts `-PhoneAddress` and requires an explicit choice when multiple usable addresses exist.
+- The BTHX and bridge manual queues were purged on disconnect/release and never restarted. `SetRadioPresent()` now restarts them before enumerating the child again.
+- `SetRadioPresent()` and `SetRadioAbsent()` now hold WDF references to the main device across child-list operations. The driver unload callback deletes the control device.
+- `driver_wifi_pipe.py` now opens its shared handle for overlapped I/O and supplies a distinct `OVERLAPPED` event for each concurrent IOCTL.
 
 ## Unresolved high-impact risks
 
@@ -30,4 +33,4 @@ This is a source review, not a runtime or Windows kernel verification. The chang
 - `linux_bt_uart.c` accepts an optional bind IPv4 address; sample systemd units restart the UART listener after disconnects and keep the HCI client supervised. They still need installation-specific paths/IP values.
 - The UART program itself accepts one connection and exits after disconnect; its sample systemd unit restarts it. The server retries its outbound TCP connection internally.
 - Sustained ACL/OBEX/L2CAP and low-latency GATT/LE Audio traffic have not been stress-tested over Wi-Fi or WAN.
-- No tests or target-device builds were run as part of this review. The three Linux C files passed GCC syntax-only checks; this does not validate Bluetooth runtime behavior. Existing untracked Linux executables were left out of the changes.
+- No tests or target-device builds were run as part of this review. The three Linux C files passed GCC syntax-only checks and `driver_wifi_pipe.py` passed a Python syntax compile; these checks do not validate runtime behavior. Existing untracked Linux executables were left out of the changes.

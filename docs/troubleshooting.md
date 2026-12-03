@@ -10,6 +10,7 @@
 ## Phone cannot connect
 
 - Ensure Windows is listening on TCP 9000 and the phone uses the current PC IPv4 address.
+- If `start_bridge.ps1` reports multiple address candidates, rerun it with `-PhoneAddress` set to the PC address reachable from the phone.
 - Check the Windows Firewall rule created by `start_bridge.ps1` and the network's client isolation/firewall settings.
 - Both bridge processes must be on a trusted network. The TCP stream has no authentication or encryption.
 

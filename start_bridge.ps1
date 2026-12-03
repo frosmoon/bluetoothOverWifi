@@ -1,5 +1,6 @@
 param(
-    [string]$Python = "python"
+    [string]$Python = "python",
+    [string]$PhoneAddress
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,11 +12,32 @@ $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Elevating to Administrator..." -ForegroundColor Yellow
-    Start-Process powershell.exe -Verb RunAs -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $MyInvocation.MyCommand.Path, "-Python", $Python) -WorkingDirectory $ProjectDir
+    $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $MyInvocation.MyCommand.Path, "-Python", $Python)
+    if ($PhoneAddress) { $arguments += @("-PhoneAddress", $PhoneAddress) }
+    Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -WorkingDirectory $ProjectDir
     exit
 }
 
 if (-not (Test-Path $BridgePy)) { throw "Missing $BridgePy" }
+
+$addresses = @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred |
+    Where-Object {
+        $_.InterfaceAlias -notlike "*Loopback*" -and
+        $_.IPAddress -notlike "127.*" -and
+        $_.IPAddress -notlike "169.254.*" -and
+        -not $_.SkipAsSource
+    })
+
+if ($PhoneAddress) {
+    $match = $addresses | Where-Object { $_.IPAddress -eq $PhoneAddress } | Select-Object -First 1
+    if (-not $match) { throw "PhoneAddress '$PhoneAddress' is not an active, usable local IPv4 address." }
+    $ip = $match.IPAddress
+} elseif ($addresses.Count -eq 1) {
+    $ip = $addresses[0].IPAddress
+} else {
+    $candidates = ($addresses | ForEach-Object { "  $($_.IPAddress) ($($_.InterfaceAlias))" }) -join "`n"
+    throw "Choose the address reachable from the phone and rerun with -PhoneAddress. Candidates:`n$candidates"
+}
 
 # Firewall rule
 $ruleName = "BluetoothOverWifi TCP 9000"
@@ -23,8 +45,6 @@ if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContin
     Write-Host "Adding Firewall rule..." -ForegroundColor Gray
     New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort 9000 -Profile Any | Out-Null
 }
-
-$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -notlike "*Loopback*" -and $_.IPv4Address -notlike "169.254.*" } | Select-Object -First 1).IPv4Address
 
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "   Bluetooth Over Wifi - PC Bridge" -ForegroundColor Cyan

@@ -30,7 +30,7 @@ The maintained path in this repository is `Driver.c` + `bridge_win.py` on Window
    .\start_bridge.ps1
    ```
 
-   It prints the PC address to use from the phone and listens on TCP port 9000.
+   It prints the PC address to use from the phone and listens on TCP port 9000. If Windows has multiple active IPv4 addresses, choose the one reachable from the phone and pass it with `-PhoneAddress 192.168.1.20`.
 
 ## Rooted Android phone
 

@@ -8,6 +8,9 @@
 #define IOCTL_VBTH_BRIDGE_READ  CTL_CODE(FILE_DEVICE_VBTH, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VBTH_BRIDGE_WRITE CTL_CODE(FILE_DEVICE_VBTH, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_VBTH_BRIDGE_ENABLE_RADIO CTL_CODE(FILE_DEVICE_VBTH, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define VBTH_MAX_INBOUND_ACL_PACKETS 512
+#define VBTH_MAX_INBOUND_ACL_BYTES (2u * 1024u * 1024u)
+#define VBTH_MAX_INBOUND_EVENT_PACKETS 256
 
 // Size of the HCI header ([DataLen:4][Type:1]) in front of Data
 #define HCI_HDR_SIZE ((size_t)FIELD_OFFSET(BTHX_HCI_READ_WRITE_CONTEXT, Data))
@@ -27,6 +30,13 @@ typedef struct _VBTH_CHILD_DESCRIPTION {
     ULONG Instance;
 } VBTH_CHILD_DESCRIPTION, *PVBTH_CHILD_DESCRIPTION;
 
+typedef struct _VBTH_QUEUED_PACKET {
+    LIST_ENTRY Link;
+    UCHAR Type;
+    ULONG DataLen;
+    UCHAR Data[1];
+} VBTH_QUEUED_PACKET, *PVBTH_QUEUED_PACKET;
+
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
 
 //
@@ -43,6 +53,11 @@ static struct {
     WDFQUEUE    BthAclReadQueue;  // owned by MainDevice
     WDFQUEUE    BthWriteQueue;    // owned by MainDevice
     WDFQUEUE    BridgeReadQueue;  // owned by the control device
+    LIST_ENTRY  InboundEventPackets;
+    LIST_ENTRY  InboundAclPackets;
+    ULONG       InboundEventCount;
+    ULONG       InboundAclCount;
+    ULONG       InboundAclBytes;
 } g_Vbth;
 
 DRIVER_INITIALIZE DriverEntry;
@@ -54,6 +69,181 @@ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL BridgeEvtIoDeviceControl;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP MainDeviceCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP BthQueueCleanup;
 EVT_WDF_OBJECT_CONTEXT_CLEANUP BridgeQueueCleanup;
+EVT_WDF_IO_QUEUE_IO_CANCELED_ON_QUEUE QueueEvtIoCanceledOnQueue;
+EVT_WDF_FILE_CLEANUP BridgeEvtFileCleanup;
+EVT_WDF_DEVICE_RELEASE_HARDWARE MainDeviceReleaseHardware;
+
+static VOID DeliverQueuedIncoming(VOID);
+static NTSTATUS SetRadioAbsent(VOID);
+
+static VOID ClearInboundPackets(VOID)
+{
+    LIST_ENTRY localList;
+    InitializeListHead(&localList);
+    WdfSpinLockAcquire(g_Vbth.Lock);
+    while (!IsListEmpty(&g_Vbth.InboundEventPackets))
+        InsertTailList(&localList, RemoveHeadList(&g_Vbth.InboundEventPackets));
+    while (!IsListEmpty(&g_Vbth.InboundAclPackets))
+        InsertTailList(&localList, RemoveHeadList(&g_Vbth.InboundAclPackets));
+    g_Vbth.InboundEventCount = 0;
+    g_Vbth.InboundAclCount = 0;
+    g_Vbth.InboundAclBytes = 0;
+    WdfSpinLockRelease(g_Vbth.Lock);
+
+    while (!IsListEmpty(&localList)) {
+        PLIST_ENTRY entry = RemoveHeadList(&localList);
+        ExFreePoolWithTag(CONTAINING_RECORD(entry, VBTH_QUEUED_PACKET, Link), 'hBtV');
+    }
+}
+
+static NTSTATUS QueueIncomingPacket(UCHAR Type, PUCHAR Data, ULONG DataLen)
+{
+    PVBTH_QUEUED_PACKET packet;
+    LIST_ENTRY *list;
+    SIZE_T allocationSize;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if ((Type == HciPacketEvent && DataLen > 257) ||
+        (Type == HciPacketAclData && DataLen > 4096) ||
+        (Type != HciPacketEvent && Type != HciPacketAclData)) {
+        return STATUS_INVALID_BUFFER_SIZE;
+    }
+    allocationSize = FIELD_OFFSET(VBTH_QUEUED_PACKET, Data) + DataLen;
+    packet = (PVBTH_QUEUED_PACKET)ExAllocatePoolWithTag(NonPagedPoolNx, allocationSize, 'hBtV');
+    if (packet == NULL) return STATUS_INSUFFICIENT_RESOURCES;
+    packet->Type = Type;
+    packet->DataLen = DataLen;
+    RtlCopyMemory(packet->Data, Data, DataLen);
+
+    WdfSpinLockAcquire(g_Vbth.Lock);
+    if (Type == HciPacketEvent) {
+        if (g_Vbth.InboundEventCount >= VBTH_MAX_INBOUND_EVENT_PACKETS) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+        } else {
+            list = &g_Vbth.InboundEventPackets;
+            InsertTailList(list, &packet->Link);
+            g_Vbth.InboundEventCount++;
+        }
+    } else if (g_Vbth.InboundAclCount >= VBTH_MAX_INBOUND_ACL_PACKETS ||
+               DataLen > VBTH_MAX_INBOUND_ACL_BYTES - g_Vbth.InboundAclBytes) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        list = &g_Vbth.InboundAclPackets;
+        InsertTailList(list, &packet->Link);
+        g_Vbth.InboundAclCount++;
+        g_Vbth.InboundAclBytes += DataLen;
+    }
+    WdfSpinLockRelease(g_Vbth.Lock);
+
+    if (!NT_SUCCESS(status)) {
+        KdPrint(("VBTH: inbound %s queue full/oversized (%lu bytes) -> 0x%08X\n",
+                 Type == HciPacketEvent ? "event" : "ACL", DataLen, status));
+        ExFreePoolWithTag(packet, 'hBtV');
+        return status;
+    }
+    DeliverQueuedIncoming();
+    return STATUS_SUCCESS;
+}
+
+static VOID DeliverQueuedIncoming(VOID)
+{
+    for (;;) {
+        WDFREQUEST readReq = NULL;
+        PVBTH_QUEUED_PACKET packet = NULL;
+        WDFQUEUE readQueue = NULL;
+        NTSTATUS status = STATUS_NO_MORE_ENTRIES;
+        WDFMEMORY outMemory = NULL;
+        PBTHX_HCI_READ_WRITE_CONTEXT outCtx;
+        size_t outSize = 0;
+        size_t needed;
+
+        WdfSpinLockAcquire(g_Vbth.Lock);
+        if (!IsListEmpty(&g_Vbth.InboundEventPackets) && g_Vbth.BthEventReadQueue != NULL) {
+            readQueue = g_Vbth.BthEventReadQueue;
+            status = WdfIoQueueRetrieveNextRequest(readQueue, &readReq);
+            if (NT_SUCCESS(status)) {
+                packet = CONTAINING_RECORD(RemoveHeadList(&g_Vbth.InboundEventPackets),
+                                           VBTH_QUEUED_PACKET, Link);
+                g_Vbth.InboundEventCount--;
+            }
+        }
+        if (packet == NULL && !IsListEmpty(&g_Vbth.InboundAclPackets) &&
+            g_Vbth.BthAclReadQueue != NULL) {
+            readQueue = g_Vbth.BthAclReadQueue;
+            status = WdfIoQueueRetrieveNextRequest(readQueue, &readReq);
+            if (NT_SUCCESS(status)) {
+                packet = CONTAINING_RECORD(RemoveHeadList(&g_Vbth.InboundAclPackets),
+                                           VBTH_QUEUED_PACKET, Link);
+                g_Vbth.InboundAclCount--;
+                g_Vbth.InboundAclBytes -= packet->DataLen;
+            }
+        }
+        WdfSpinLockRelease(g_Vbth.Lock);
+
+        if (packet == NULL || readReq == NULL) return;
+        needed = HCI_HDR_SIZE + (size_t)packet->DataLen;
+        status = WdfRequestRetrieveOutputMemory(readReq, &outMemory);
+        if (NT_SUCCESS(status)) {
+            outCtx = (PBTHX_HCI_READ_WRITE_CONTEXT)WdfMemoryGetBuffer(outMemory, &outSize);
+            if (outSize < needed) status = STATUS_BUFFER_TOO_SMALL;
+        }
+        if (NT_SUCCESS(status)) {
+            outCtx->DataLen = packet->DataLen;
+            outCtx->Type = packet->Type;
+            RtlCopyMemory(outCtx->Data, packet->Data, packet->DataLen);
+            WdfRequestCompleteWithInformation(readReq, STATUS_SUCCESS, needed);
+        } else {
+            KdPrint(("VBTH: queued inbound packet %u bytes -> 0x%08X\n",
+                     packet->DataLen, status));
+            WdfRequestComplete(readReq, status);
+        }
+        ExFreePoolWithTag(packet, 'hBtV');
+    }
+}
+
+static VOID PurgeBridgeReadQueue(VOID)
+{
+    WDFQUEUE queue;
+    WdfSpinLockAcquire(g_Vbth.Lock);
+    queue = g_Vbth.BridgeReadQueue;
+    WdfSpinLockRelease(g_Vbth.Lock);
+    if (queue != NULL) WdfIoQueuePurgeSynchronously(queue);
+}
+
+static VOID PurgeBthQueues(PDEVICE_CONTEXT devCtx)
+{
+    if (devCtx->BthEventReadQueue != NULL)
+        WdfIoQueuePurgeSynchronously(devCtx->BthEventReadQueue);
+    if (devCtx->BthAclReadQueue != NULL)
+        WdfIoQueuePurgeSynchronously(devCtx->BthAclReadQueue);
+    if (devCtx->BthWriteQueue != NULL)
+        WdfIoQueuePurgeSynchronously(devCtx->BthWriteQueue);
+}
+
+VOID QueueEvtIoCanceledOnQueue(WDFQUEUE Queue, WDFREQUEST Request)
+{
+    UNREFERENCED_PARAMETER(Queue);
+    // KMDF owns cancellation while the request is in a manual queue; marking
+    // it cancelable again would conflict with queue ownership.
+    WdfRequestComplete(Request, STATUS_CANCELLED);
+}
+
+VOID BridgeEvtFileCleanup(WDFFILEOBJECT FileObject)
+{
+    UNREFERENCED_PARAMETER(FileObject);
+    // Closing either control handle ends the single bridge session.
+    (VOID)SetRadioAbsent();
+}
+
+NTSTATUS MainDeviceReleaseHardware(WDFDEVICE Device, WDFCMRESLIST ResourcesTranslated)
+{
+    PDEVICE_CONTEXT devCtx = GetDeviceContext(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+    PurgeBthQueues(devCtx);
+    PurgeBridgeReadQueue();
+    ClearInboundPackets();
+    return STATUS_SUCCESS;
+}
 
 static NTSTATUS SetRadioPresent(VOID)
 {
@@ -69,6 +259,28 @@ static NTSTATUS SetRadioPresent(VOID)
     WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&childDesc.Header, sizeof(childDesc));
     childDesc.Instance = 1;
     return WdfChildListAddOrUpdateChildDescriptionAsPresent(childList, &childDesc.Header, NULL);
+}
+
+static NTSTATUS SetRadioAbsent(VOID)
+{
+    WDFCHILDLIST childList;
+    WDFDEVICE mainDevice;
+    VBTH_CHILD_DESCRIPTION childDesc;
+
+    WdfSpinLockAcquire(g_Vbth.Lock);
+    childList = g_Vbth.ChildList;
+    mainDevice = g_Vbth.MainDevice;
+    WdfSpinLockRelease(g_Vbth.Lock);
+    if (childList == NULL || mainDevice == NULL) return STATUS_DEVICE_NOT_CONNECTED;
+
+    PurgeBridgeReadQueue();
+    PurgeBthQueues(GetDeviceContext(mainDevice));
+    ClearInboundPackets();
+
+    RtlZeroMemory(&childDesc, sizeof(childDesc));
+    WDF_CHILD_IDENTIFICATION_DESCRIPTION_HEADER_INIT(&childDesc.Header, sizeof(childDesc));
+    childDesc.Instance = 1;
+    return WdfChildListUpdateChildDescriptionAsMissing(childList, &childDesc.Header);
 }
 
 VOID VirtualBthEvtChildIoDeviceControl(
@@ -173,6 +385,7 @@ NTSTATUS VirtualBthEvtChildListCreateDevice(
 
 VOID MainDeviceCleanup(WDFOBJECT Object)
 {
+    ClearInboundPackets();
     WdfSpinLockAcquire(g_Vbth.Lock);
     if (g_Vbth.MainDevice == (WDFDEVICE)Object) {
         g_Vbth.MainDevice = NULL;
@@ -197,61 +410,6 @@ VOID BridgeQueueCleanup(WDFOBJECT Object)
         g_Vbth.BridgeReadQueue = NULL;
     }
     WdfSpinLockRelease(g_Vbth.Lock);
-}
-
-//
-// Completes one parked READ request (BthPort's or the bridge's) with a packet.
-// Returns STATUS_DEVICE_NOT_READY when nobody is waiting for data right now.
-//
-static NTSTATUS DeliverPacket(BOOLEAN ToBth, UCHAR PacketType, PUCHAR Payload, ULONG PayloadLen)
-{
-    WDFREQUEST readReq = NULL;
-    NTSTATUS status;
-    PBTHX_HCI_READ_WRITE_CONTEXT outCtx = NULL;
-    WDFMEMORY outMemory = NULL;
-    size_t outSize = 0;
-    size_t needed = HCI_HDR_SIZE + (size_t)PayloadLen;
-
-    WdfSpinLockAcquire(g_Vbth.Lock);
-    {
-        WDFQUEUE q;
-        if (ToBth) {
-            q = (PacketType == HciPacketEvent) ? g_Vbth.BthEventReadQueue :
-                (PacketType == HciPacketAclData) ? g_Vbth.BthAclReadQueue : NULL;
-        } else {
-            q = g_Vbth.BridgeReadQueue;
-        }
-        if (q == NULL) {
-            status = STATUS_DEVICE_NOT_CONNECTED;
-        } else {
-            status = WdfIoQueueRetrieveNextRequest(q, &readReq);
-        }
-    }
-    WdfSpinLockRelease(g_Vbth.Lock);
-
-    if (!NT_SUCCESS(status)) {
-        return (status == STATUS_NO_MORE_ENTRIES) ? STATUS_DEVICE_NOT_READY : status;
-    }
-
-    if (ToBth) {
-        status = WdfRequestRetrieveOutputMemory(readReq, &outMemory);
-        if (NT_SUCCESS(status)) {
-            outCtx = (PBTHX_HCI_READ_WRITE_CONTEXT)WdfMemoryGetBuffer(outMemory, &outSize);
-            if (outSize < needed) status = STATUS_BUFFER_TOO_SMALL;
-        }
-    } else {
-        status = WdfRequestRetrieveOutputBuffer(readReq, needed, (PVOID*)&outCtx, &outSize);
-    }
-    if (!NT_SUCCESS(status)) {
-        WdfRequestComplete(readReq, status);
-        return status;
-    }
-
-    outCtx->DataLen = PayloadLen;
-    outCtx->Type = PacketType;
-    RtlCopyMemory(outCtx->Data, Payload, PayloadLen);
-    WdfRequestCompleteWithInformation(readReq, STATUS_SUCCESS, needed);
-    return STATUS_SUCCESS;
 }
 
 // Pair queued BthPort writes with bridge reads. Both queues are manual and
@@ -402,7 +560,10 @@ VOID VirtualBthEvtIoDeviceControl(
                     status = STATUS_BUFFER_TOO_SMALL;
                 } else {
                     RtlZeroMemory(caps, sizeof(BTHX_CAPABILITIES));
-                    caps->MaxAclTransferInSize = 1024;
+                    // Leave room for a full controller-reported ACL packet
+                    // (including its 4-byte HCI ACL header) up to 4 KiB.
+                    // BthPort separately paces writes using HCI buffer credits.
+                    caps->MaxAclTransferInSize = 4096;
                     // BthPort refuses to start unless the transport advertises
                     // HCI-bypass SCO support and at least one SCO channel.
                     caps->ScoSupport           = ScoSupportHCIBypass;
@@ -471,6 +632,7 @@ VOID VirtualBthEvtIoDeviceControl(
                         status = WdfRequestForwardToIoQueue(Request, readQueue);
                         if (NT_SUCCESS(status)) {
                             DeliverQueuedWrites();
+                            DeliverQueuedIncoming();
                             return;
                         }
                     }
@@ -532,15 +694,18 @@ VOID BridgeEvtIoDeviceControl(
             if (inCtx->DataLen > inSize - HCI_HDR_SIZE) {
                 status = STATUS_BUFFER_TOO_SMALL;
             } else {
-                status = DeliverPacket(TRUE, inCtx->Type, inCtx->Data, inCtx->DataLen);
-                KdPrint(("VBTH: bridge DeliverPacket -> 0x%08X\n", status));
+                status = QueueIncomingPacket(inCtx->Type, inCtx->Data, inCtx->DataLen);
+                if (!NT_SUCCESS(status))
+                    KdPrint(("VBTH: bridge inbound packet type=%u len=%lu -> 0x%08X\n",
+                             inCtx->Type, inCtx->DataLen, status));
             }
         }
     } else if (IoControlCode == IOCTL_VBTH_BRIDGE_ENABLE_RADIO) {
         PULONG enabled = NULL;
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(ULONG), (PVOID*)&enabled, NULL);
         if (NT_SUCCESS(status)) {
-            status = (*enabled == 1) ? SetRadioPresent() : STATUS_INVALID_PARAMETER;
+            status = (*enabled == 1) ? SetRadioPresent() :
+                     (*enabled == 0) ? SetRadioAbsent() : STATUS_INVALID_PARAMETER;
         }
     }
 
@@ -557,6 +722,8 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
     WDFDEVICE ctrlDevice = NULL;
     WDF_IO_QUEUE_CONFIG queueCfg;
     WDF_OBJECT_ATTRIBUTES qattrs;
+    WDF_FILEOBJECT_CONFIG fileCfg;
+    WDF_OBJECT_ATTRIBUTES fileAttrs;
     WDFQUEUE bridgeQueue;
     UNICODE_STRING ntDevName = RTL_CONSTANT_STRING(L"\\Device\\VirtualBthBridge");
     UNICODE_STRING dosSymLink = RTL_CONSTANT_STRING(L"\\DosDevices\\VirtualBthBridge");
@@ -568,6 +735,11 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
 
     status = WdfDeviceInitAssignName(ctrlInit, &ntDevName);
     if (!NT_SUCCESS(status)) goto fail;
+
+    WDF_FILEOBJECT_CONFIG_INIT(&fileCfg, WDF_NO_EVENT_CALLBACK,
+                               WDF_NO_EVENT_CALLBACK, BridgeEvtFileCleanup);
+    WDF_OBJECT_ATTRIBUTES_INIT(&fileAttrs);
+    WdfDeviceInitSetFileObjectConfig(ctrlInit, &fileCfg, &fileAttrs);
 
     status = WdfDeviceCreate(&ctrlInit, WDF_NO_OBJECT_ATTRIBUTES, &ctrlDevice);
     if (!NT_SUCCESS(status)) goto fail;
@@ -585,6 +757,7 @@ static NTSTATUS CreateControlDevice(WDFDRIVER Driver)
 
     WDF_IO_QUEUE_CONFIG_INIT(&queueCfg, WdfIoQueueDispatchManual);
     queueCfg.PowerManaged = WdfFalse;
+    queueCfg.EvtIoCanceledOnQueue = QueueEvtIoCanceledOnQueue;
     WDF_OBJECT_ATTRIBUTES_INIT(&qattrs);
     qattrs.EvtCleanupCallback = BridgeQueueCleanup;
     status = WdfIoQueueCreate(ctrlDevice, &queueCfg, &qattrs, &bridgeQueue);
@@ -617,6 +790,7 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     WDF_OBJECT_ATTRIBUTES qattrs;
     WDF_IO_QUEUE_CONFIG queueCfg;
     WDF_CHILD_LIST_CONFIG childListCfg;
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpCallbacks;
     WDFDEVICE device;
     PDEVICE_CONTEXT devCtx;
     BOOLEAN alreadyPresent;
@@ -633,6 +807,9 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
 
     WDF_CHILD_LIST_CONFIG_INIT(&childListCfg, sizeof(VBTH_CHILD_DESCRIPTION), VirtualBthEvtChildListCreateDevice);
     WdfFdoInitSetDefaultChildListConfig(DeviceInit, &childListCfg, WDF_NO_OBJECT_ATTRIBUTES);
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpCallbacks);
+    pnpCallbacks.EvtDeviceReleaseHardware = MainDeviceReleaseHardware;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpCallbacks);
 
     // This root-enumerated device is the bus FDO. Windows' Bluetooth stack
     // binds to the Bluetooth child PDO created below, not to this bus device.
@@ -651,6 +828,7 @@ NTSTATUS VirtualBthEvtDeviceAdd(WDFDRIVER Driver, PWDFDEVICE_INIT DeviceInit)
     if (!NT_SUCCESS(status)) return status;
 
     WDF_IO_QUEUE_CONFIG_INIT(&queueCfg, WdfIoQueueDispatchManual);
+    queueCfg.EvtIoCanceledOnQueue = QueueEvtIoCanceledOnQueue;
     WDF_OBJECT_ATTRIBUTES_INIT(&qattrs);
     qattrs.EvtCleanupCallback = BthQueueCleanup;
     status = WdfIoQueueCreate(device, &queueCfg, &qattrs, &devCtx->BthEventReadQueue);
@@ -685,6 +863,9 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 
     status = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &g_Vbth.Lock);
     if (!NT_SUCCESS(status)) return status;
+
+    InitializeListHead(&g_Vbth.InboundEventPackets);
+    InitializeListHead(&g_Vbth.InboundAclPackets);
 
     return CreateControlDevice(driver);
 }

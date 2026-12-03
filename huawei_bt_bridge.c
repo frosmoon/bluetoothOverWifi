@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 
 typedef enum {
   BT_VND_OP_POWER_CTRL,
@@ -89,6 +90,56 @@ static int read_exact_fd(int fd, uint8_t *buf, int len, int timeout_ms) {
   return got;
 }
 
+static int write_all_fd(int fd, const uint8_t *buf, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    int n = write(fd, buf + sent, len - sent);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return -1;
+    sent += (size_t)n;
+  }
+  return 0;
+}
+
+static int recv_exact_sock(int fd, uint8_t *buf, size_t len) {
+  size_t got = 0;
+  while (got < len) {
+    ssize_t n = recv(fd, buf + got, len - got, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return -1;
+    got += (size_t)n;
+  }
+  return 0;
+}
+
+static int send_all_sock(int fd, const uint8_t *buf, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    ssize_t n = send(fd, buf + sent, len - sent, 0);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0)
+      return -1;
+    sent += (size_t)n;
+  }
+  return 0;
+}
+
+static int uart_read_exact(uint8_t *buf, size_t len) {
+  size_t got = 0;
+  while (got < len) {
+    int n = read_exact_fd(uart_fd, buf + got, (int)(len - got), 2000);
+    if (n <= 0)
+      return -1;
+    got += (size_t)n;
+  }
+  return 0;
+}
+
 static uint8_t vnd_xmit(uint16_t opcode, void *p_buf, void (*p_cback)(void *)) {
   (void)opcode;
   uint8_t *hdr = (uint8_t *)p_buf;
@@ -141,7 +192,11 @@ static uint8_t vnd_xmit(uint16_t opcode, void *p_buf, void (*p_cback)(void *)) {
 
 static void *uart_to_tcp(void *arg) {
   (void)arg;
-  uint8_t buf[2048];
+  uint8_t *frame = malloc(1 + 4 + 0xFFFF);
+  if (!frame) {
+    perror("malloc UART H4 frame");
+    return NULL;
+  }
   struct pollfd serial = {.fd = uart_fd, .events = POLLIN};
   while (net_fd >= 0) {
     int ready = poll(&serial, 1, 500);
@@ -149,22 +204,53 @@ static void *uart_to_tcp(void *arg) {
       continue;
     if (ready == 0)
       continue;
-    if (ready < 0 || (serial.revents & (POLLERR | POLLHUP | POLLNVAL)))
+    if (ready < 0 || (serial.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+      fprintf(stderr, "UART poll failed/reported disconnect (revents=0x%x)\n", serial.revents);
       break;
-    int n = read(uart_fd, buf, sizeof(buf));
-    if (n <= 0)
+    }
+    int fd = net_fd;
+    ssize_t n = read(uart_fd, frame, 1);
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n <= 0) {
+      fprintf(stderr, "UART H4 type read failed: %s\n", n == 0 ? "empty read" : strerror(errno));
       break;
-    int off = 0;
-    while (net_fd >= 0 && off < n) {
-      int fd = net_fd;
-      int wr = send(fd, buf + off, n - off, 0);
-      if (wr < 0 && errno == EINTR)
-        continue;
-      if (wr <= 0)
-        return NULL;
-      off += wr;
+    }
+    size_t frame_len;
+    if (frame[0] == 0x04) {
+      if (uart_read_exact(frame + 1, 2) < 0) {
+        fprintf(stderr, "Truncated UART HCI event header\n");
+        break;
+      }
+      frame_len = 3u + frame[2];
+      if (uart_read_exact(frame + 3, frame[2]) < 0) {
+        fprintf(stderr, "Truncated UART HCI event body (%u bytes expected)\n", frame[2]);
+        break;
+      }
+    } else if (frame[0] == 0x02) {
+      if (uart_read_exact(frame + 1, 4) < 0) {
+        fprintf(stderr, "Truncated UART ACL header\n");
+        break;
+      }
+      uint16_t data_len = (uint16_t)(frame[3] | ((uint16_t)frame[4] << 8));
+      frame_len = 5u + data_len;
+      if (frame_len > 1u + 4u + 0xFFFFu ||
+          uart_read_exact(frame + 5, data_len) < 0) {
+        fprintf(stderr, "Truncated/oversized UART ACL frame (%u bytes declared)\n", data_len);
+        break;
+      }
+    } else {
+      fprintf(stderr, "Unsupported H4 packet type from UART: 0x%02X\n", frame[0]);
+      break;
+    }
+    if (send_all_sock(fd, frame, frame_len) < 0) {
+      log_err("send H4 frame to Windows");
+      break;
     }
   }
+  if (net_fd >= 0)
+    shutdown(net_fd, SHUT_RDWR);
+  free(frame);
   return NULL;
 }
 
@@ -246,6 +332,7 @@ int main(int argc, char **argv) {
     }
     int opt = 1;
     setsockopt(net_fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+    setsockopt(net_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
     if (connect(net_fd, (struct sockaddr *)&dst, sizeof(dst)) < 0) {
       log_err("TCP connect; retrying in 2 seconds");
@@ -262,26 +349,46 @@ int main(int argc, char **argv) {
       close(net_fd);
       return 1;
     }
-    uint8_t buf[2048];
-    int n;
-    while ((n = recv(net_fd, buf, sizeof(buf), 0)) > 0) {
-      int off = 0;
-      while (off < n) {
-        int wr = write(uart_fd, buf + off, n - off);
-        if (wr < 0 && errno == EINTR)
-          continue;
-        if (wr <= 0)
-          break;
-        off += wr;
-      }
-      if (off != n)
-        break;
+    uint8_t *frame = malloc(1 + 4 + 0xFFFF);
+    if (!frame) {
+      perror("malloc TCP H4 frame");
+      close(net_fd);
+      net_fd = -1;
+      return 1;
     }
+    while (net_fd >= 0) {
+      if (recv_exact_sock(net_fd, frame, 1) < 0)
+        break;
+      size_t frame_len;
+      if (frame[0] == 0x01) {
+        if (recv_exact_sock(net_fd, frame + 1, 3) < 0)
+          break;
+        frame_len = 4u + frame[3];
+        if (recv_exact_sock(net_fd, frame + 4, frame[3]) < 0)
+          break;
+      } else if (frame[0] == 0x02) {
+        if (recv_exact_sock(net_fd, frame + 1, 4) < 0)
+          break;
+        uint16_t data_len = (uint16_t)(frame[3] | ((uint16_t)frame[4] << 8));
+        frame_len = 5u + data_len;
+        if (frame_len > 1u + 4u + 0xFFFFu ||
+            recv_exact_sock(net_fd, frame + 5, data_len) < 0)
+          break;
+      } else {
+        fprintf(stderr, "Unsupported H4 packet type from Windows: 0x%02X\n", frame[0]);
+        break;
+      }
+      if (write_all_fd(uart_fd, frame, frame_len) < 0) {
+        log_err("UART H4 packet write");
+        break;
+      }
+    }
+    free(frame);
     int old_fd = net_fd;
     net_fd = -1;
     shutdown(old_fd, SHUT_RDWR);
-    close(old_fd);
     pthread_join(tid, NULL);
+    close(old_fd);
     log_info("TCP disconnected; reconnecting in 2 seconds");
     sleep(2);
   }

@@ -70,104 +70,110 @@ int main(int argc, char** argv) {
 
     if (bind(srv, (struct sockaddr*)&sa, sizeof(sa)) < 0) { perror("bind"); return 1; }
     if (listen(srv, 1) < 0) { perror("listen"); return 1; }
-    printf("Listening for phone on 0.0.0.0:%d...\n", port);
-
-    struct sockaddr_in peer;
-    socklen_t plen = sizeof(peer);
-    int sock = accept(srv, (struct sockaddr*)&peer, &plen);
-    if (sock < 0) { perror("accept"); return 1; }
-    setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    printf("Phone connected from %s:%d\n", inet_ntoa(peer.sin_addr), ntohs(peer.sin_port));
-
-    // Open /dev/vhci AFTER phone connects so BlueZ init commands go straight to the radio
-    int vhci = open("/dev/vhci", O_RDWR);
-    if (vhci < 0) {
-        perror("open /dev/vhci (try: sudo modprobe hci_vhci)");
-        close(sock);
-        return 1;
-    }
-
-    // Create virtual BR/EDR+LE HCI controller (HCI_VENDOR_PKT=0xff, HCI_BREDR=0x00)
-    uint8_t create_pkt[2] = {0xff, 0x00};
-    if (write(vhci, create_pkt, 2) != 2) {
-        perror("vhci create");
-        close(vhci);
-        close(sock);
-        return 1;
-    }
-    printf("Virtual HCI adapter registered with kernel\n");
-
-    struct pollfd pfds[2] = {
-        { .fd = vhci, .events = POLLIN },
-        { .fd = sock, .events = POLLIN },
-    };
 
     uint8_t pkt[H4_MAX_FRAME];
-    while (poll(pfds, 2, -1) > 0) {
-        // 1. Linux kernel (BlueZ) -> Phone (each read from /dev/vhci is 1 complete H4 packet)
-        if (pfds[0].revents & POLLIN) {
-            ssize_t n = read(vhci, pkt, sizeof(pkt));
-            if (n <= 0) { perror("read vhci"); break; }
-            // 1. Linux kernel (BlueZ) -> Phone (each read from /dev/vhci is 1 complete H4 packet)
+
+    for (;;) {
+        printf("Listening for phone on 0.0.0.0:%d...\n", port);
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int sock = accept(srv, (struct sockaddr*)&peer, &plen);
+        if (sock < 0) {
+            if (errno == EINTR) continue;
+            perror("accept");
+            break;
+        }
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        printf("Phone connected from %s:%d\n", inet_ntoa(peer.sin_addr), ntohs(peer.sin_port));
+
+        int vhci = open("/dev/vhci", O_RDWR);
+        if (vhci < 0) {
+            perror("open /dev/vhci (try: sudo modprobe hci_vhci)");
+            close(sock);
+            return 1;
+        }
+
+        uint8_t create_pkt[2] = {0xff, 0x00};
+        if (write(vhci, create_pkt, 2) != 2) {
+            perror("vhci create");
+            close(vhci);
+            close(sock);
+            return 1;
+        }
+        printf("Virtual HCI adapter registered with kernel\n");
+
+        struct pollfd pfds[2] = {
+            { .fd = vhci, .events = POLLIN },
+            { .fd = sock, .events = POLLIN },
+        };
+
+        int tx_log = 0, rx_log = 0;
+        while (poll(pfds, 2, -1) > 0) {
             if (pfds[0].revents & POLLIN) {
                 ssize_t n = read(vhci, pkt, sizeof(pkt));
                 if (n <= 0) { perror("read vhci"); break; }
-                if (pkt[0] == 0xFF) continue; // Ignore kernel HCI_VENDOR_PKT notification from /dev/vhci
+                if (pkt[0] == 0xFF) continue;
+                if (tx_log < 10) {
+                    printf("[VHCI->TCP] type=0x%02x len=%zd\n", pkt[0], n);
+                    tx_log++;
+                }
                 if (write_all(sock, pkt, (size_t)n) < 0) { perror("write tcp"); break; }
             }
-	    if (write_all(sock, pkt, (size_t)n) < 0) { perror("write tcp"); break; }
-        }
 
-        // 2. Phone -> Linux kernel (frame-aligned H4 reads so /dev/vhci gets 1 packet per write)
-        if (pfds[1].revents & POLLIN) {
-            uint8_t ptype = 0;
-            if (read_exact(sock, &ptype, 1) < 0) break;
-            pkt[0] = ptype;
+            if (pfds[1].revents & POLLIN) {
+                uint8_t ptype = 0;
+                if (read_exact(sock, &ptype, 1) < 0) break;
+                pkt[0] = ptype;
 
-            size_t total = 0;
-            if (ptype == 0x04) { // HCI Event: [0x04][evt][plen][payload]
-                if (read_exact(sock, pkt + 1, 2) < 0) break;
-                uint8_t len = pkt[2];
-                if (len > 0 && read_exact(sock, pkt + 3, len) < 0) break;
-                total = 3 + (size_t)len;
-            } else if (ptype == 0x02) { // HCI ACL: [0x02][hdl_lo][hdl_hi][len_lo][len_hi][payload]
-                if (read_exact(sock, pkt + 1, 4) < 0) break;
-                uint16_t len = (uint16_t)(pkt[3] | (pkt[4] << 8));
-                if (5 + (size_t)len > sizeof(pkt)) {
-                    fprintf(stderr, "Oversized ACL packet: %u\n", len);
+                size_t total = 0;
+                if (ptype == 0x04) {
+                    if (read_exact(sock, pkt + 1, 2) < 0) break;
+                    uint8_t len = pkt[2];
+                    if (len > 0 && read_exact(sock, pkt + 3, len) < 0) break;
+                    total = 3 + (size_t)len;
+                } else if (ptype == 0x02) {
+                    if (read_exact(sock, pkt + 1, 4) < 0) break;
+                    uint16_t len = (uint16_t)(pkt[3] | (pkt[4] << 8));
+                    if (5 + (size_t)len > sizeof(pkt)) {
+                        fprintf(stderr, "Oversized ACL packet: %u\n", len);
+                        break;
+                    }
+                    if (len > 0 && read_exact(sock, pkt + 5, len) < 0) break;
+                    total = 5 + (size_t)len;
+                } else if (ptype == 0x03) {
+                    if (read_exact(sock, pkt + 1, 3) < 0) break;
+                    uint8_t len = pkt[3];
+                    if (len > 0 && read_exact(sock, pkt + 4, len) < 0) break;
+                    total = 4 + (size_t)len;
+                } else if (ptype == 0x05) {
+                    if (read_exact(sock, pkt + 1, 4) < 0) break;
+                    uint16_t len = (uint16_t)(pkt[3] | ((pkt[4] & 0x3F) << 8));
+                    total = 5 + (size_t)len;
+                    if (total > sizeof(pkt) ||
+                        (len > 0 && read_exact(sock, pkt + 5, len) < 0)) break;
+                } else {
+                    fprintf(stderr, "Invalid H4 type from phone: 0x%02x\n", ptype);
                     break;
                 }
-                if (len > 0 && read_exact(sock, pkt + 5, len) < 0) break;
-                total = 5 + (size_t)len;
-            } else if (ptype == 0x03) { // HCI SCO: [0x03][hdl_lo][hdl_hi][plen][payload]
-                if (read_exact(sock, pkt + 1, 3) < 0) break;
-                uint8_t len = pkt[3];
-                if (len > 0 && read_exact(sock, pkt + 4, len) < 0) break;
-                total = 4 + (size_t)len;
-            } else if (ptype == 0x05) { // HCI ISO: [0x05][handle/flags][len:14][payload]
-                if (read_exact(sock, pkt + 1, 4) < 0) break;
-                uint16_t len = (uint16_t)(pkt[3] | ((pkt[4] & 0x3F) << 8));
-                total = 5 + (size_t)len;
-                if (total > sizeof(pkt) ||
-                    (len > 0 && read_exact(sock, pkt + 5, len) < 0)) break;
-            } else {
-                fprintf(stderr, "Invalid H4 type from phone: 0x%02x\n", ptype);
-                break;
+
+                if (rx_log < 10) {
+                    printf("[TCP->VHCI] type=0x%02x len=%zu\n", ptype, total);
+                    rx_log++;
+                }
+                if (write(vhci, pkt, total) != (ssize_t)total) {
+                    perror("write vhci");
+                    break;
+                }
             }
 
-            // /dev/vhci requires 1 complete H4 packet per write() syscall
-            if (write(vhci, pkt, total) != (ssize_t)total) {
-                perror("write vhci");
-                break;
-            }
+            if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP)) break;
         }
 
-        if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP)) break;
+        printf("Disconnected; destroying virtual HCI adapter\n");
+        close(vhci);
+        close(sock);
     }
 
-    printf("Disconnected\n");
-    close(vhci);
-    close(sock);
     close(srv);
     return 0;
 }

@@ -61,6 +61,7 @@ static atomic_int fw_done = 0;
 static int uart_fd = -1;
 static atomic_int net_fd = -1;
 static atomic_int fw_failed = 0;
+static pthread_mutex_t net_tx_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void log_info(const char *msg) { fprintf(stdout, "[+] %s\n", msg); }
 void log_err(const char *msg) { fprintf(stderr, "[-] %s: %s\n", msg, strerror(errno)); }
@@ -269,11 +270,14 @@ static void *uart_to_tcp(void *arg) {
       fprintf(stderr, "Unsupported H4 packet type from UART: 0x%02X\n", frame[0]);
       break;
     }
-    if (rx_logged < 6) {
+    if (rx_logged < 12) {
       fprintf(stderr, "[RX UART->TCP] type=0x%02X len=%zu\n", frame[0], frame_len);
       rx_logged++;
     }
-    if (send_all_sock(fd, frame, frame_len) < 0) {
+    pthread_mutex_lock(&net_tx_lock);
+    int rc = send_all_sock(fd, frame, frame_len);
+    pthread_mutex_unlock(&net_tx_lock);
+    if (rc < 0) {
       log_err("send H4 frame to host");
       break;
     }
@@ -358,9 +362,8 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  // AOSP bt_vendor_lib.h: BT_VND_LPM_DISABLE = 0, BT_VND_LPM_WAKE_ASSERT = 0
-  uint8_t lpm_disable = 0;
-  uint8_t wake_assert = 0;
+  uint8_t lpm_disable = 0; // BT_VND_LPM_DISABLE
+  uint8_t wake_assert = 0; // BT_VND_LPM_WAKE_ASSERT
   vnd->op(BT_VND_OP_LPM_SET_MODE, &lpm_disable);
   vnd->op(BT_VND_OP_LPM_WAKE_SET_STATE, &wake_assert);
 
@@ -440,7 +443,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Unsupported H4 packet type from host: 0x%02X\n", frame[0]);
         break;
       }
-      if (tx_logged < 6) {
+
+      // Broadcom/HiSilicon chips reset UART baudrate back to 115200 on raw HCI_Reset
+      if (frame_len == 4 && frame[0] == 0x01 && frame[1] == 0x03 &&
+          frame[2] == 0x0C && frame[3] == 0x00) {
+        uint8_t reset_rsp[7] = {0x04, 0x0E, 0x04, 0x01, 0x03, 0x0C, 0x00};
+        fprintf(stderr, "[Intercept] HCI_Reset (0x0c03) -> synthetic Command Complete\n");
+        pthread_mutex_lock(&net_tx_lock);
+        int rc = send_all_sock(net_fd, reset_rsp, sizeof(reset_rsp));
+        pthread_mutex_unlock(&net_tx_lock);
+        if (rc < 0) {
+          log_err("send synthetic HCI_Reset reply");
+          break;
+        }
+        continue;
+      }
+
+      if (tx_logged < 12) {
         fprintf(stderr, "[TX TCP->UART] type=0x%02X len=%zu\n", frame[0], frame_len);
         tx_logged++;
       }

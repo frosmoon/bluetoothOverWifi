@@ -160,3 +160,7 @@ cython_debug/
 #  option (not recommended) you can uncomment the following to ignore the entire idea folder.
 #.idea/
 
+linux_bt_server
+linux_bt_uart
+linux_bt_client
+*.o

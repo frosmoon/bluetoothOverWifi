@@ -30,23 +30,9 @@ typedef enum {
     BT_VND_OP_EPILOG
 } bt_vendor_opcode_t;
 
-typedef enum {
-    BT_VND_PWR_OFF,
-    BT_VND_PWR_ON,
-} bt_vendor_power_state_t;
-
-typedef enum {
-    BT_VND_OP_RESULT_SUCCESS,
-    BT_VND_OP_RESULT_FAIL,
-} bt_vendor_op_result_t;
-
-typedef enum {
-    CH_CMD,
-    CH_EVT,
-    CH_ACL_OUT,
-    CH_ACL_IN,
-    CH_MAX
-} hdler_ch_t;
+typedef enum { BT_VND_PWR_OFF, BT_VND_PWR_ON } bt_vendor_power_state_t;
+typedef enum { BT_VND_OP_RESULT_SUCCESS, BT_VND_OP_RESULT_FAIL } bt_vendor_op_result_t;
+typedef enum { CH_CMD, CH_EVT, CH_ACL_OUT, CH_ACL_IN, CH_MAX } hdler_ch_t;
 
 typedef struct {
     uint16_t event;
@@ -132,9 +118,7 @@ static uint8_t on_xmit(uint16_t opcode, void* p_buf, void (*p_cback)(void*)) {
     if (!p_buf || g_fd_cmd < 0 || g_fd_evt < 0) return 0;
 
     HC_BT_HDR* hdr = (HC_BT_HDR*)p_buf;
-    if (write_smd_packet(g_fd_cmd, hdr->data + hdr->offset, hdr->len, "fw-cmd") < 0) {
-        return 0;
-    }
+    if (write_smd_packet(g_fd_cmd, hdr->data + hdr->offset, hdr->len, "fw-cmd") < 0) return 0;
 
     struct pollfd pfd = { .fd = g_fd_evt, .events = POLLIN };
     if (poll(&pfd, 1, 2000) <= 0 || !(pfd.revents & POLLIN)) {
@@ -205,7 +189,6 @@ static void* tcp_to_smd(void* unused) {
     int sock = atomic_load(&g_sock);
     uint8_t* frame = malloc(H4_MAX_FRAME);
     if (!frame) {
-        perror("malloc H4 frame");
         g_stop = 1;
         return NULL;
     }
@@ -247,6 +230,7 @@ static void* tcp_to_smd(void* unused) {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IONBF, 0);
     if (argc < 3) {
         fprintf(stderr, "Usage: %s <host_ip> <port>\n", argv[0]);
         return 1;
@@ -311,7 +295,7 @@ int main(int argc, char** argv) {
     int fd_acl_in  = (fds[CH_ACL_IN] >= 0) ? fds[CH_ACL_IN] : fds[CH_ACL_OUT];
 
     if (fd_cmd < 0 || fd_evt < 0 || fd_acl_out < 0 || fd_acl_in < 0) {
-        fprintf(stderr, "Failed to open SMD channels (turn Android Bluetooth OFF first)\n");
+        fprintf(stderr, "Failed to open SMD channels\n");
         return 1;
     }
     g_fd_cmd = fd_cmd;
@@ -324,7 +308,7 @@ int main(int argc, char** argv) {
     ts.tv_sec += 5;
     pthread_mutex_lock(&g_mtx);
     while (!g_fw_done) {
-        if (pthread_cond_timedwait(&g_mtx, &g_mtx, &ts) == ETIMEDOUT) break;
+        if (pthread_cond_timedwait(&g_cond, &g_mtx, &ts) == ETIMEDOUT) break;
     }
     pthread_mutex_unlock(&g_mtx);
     printf("FW_CFG done=%d res=%d\n", g_fw_done, g_fw_res);
@@ -332,19 +316,13 @@ int main(int argc, char** argv) {
     uint8_t lpm = 0;
     vnd->op(BT_VND_OP_SET_LPM_MODE, &lpm);
 
-    uint8_t* pkt = malloc(H4_MAX_FRAME);
-    if (!pkt) {
-        perror("malloc SMD frame");
-        g_quit = 1;
-    }
+    uint8_t* rx_buf[2] = { malloc(H4_MAX_FRAME), malloc(H4_MAX_FRAME) };
+    uint8_t* tx_frame = malloc(H4_MAX_FRAME + 1u);
+    if (!rx_buf[0] || !rx_buf[1] || !tx_frame) g_quit = 1;
 
     while (!g_quit) {
         int sock = socket(AF_INET, SOCK_STREAM, 0);
-        if (sock < 0) {
-            perror("socket");
-            sleep(1);
-            continue;
-        }
+        if (sock < 0) { sleep(1); continue; }
         int one = 1;
         setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         struct sockaddr_in sa = {0};
@@ -362,10 +340,10 @@ int main(int argc, char** argv) {
 
         printf("Connected to %s:%d\n", host, port);
         g_stop = 0;
+        size_t rx_len[2] = {0, 0};
 
         pthread_t tx_thread;
         if (pthread_create(&tx_thread, NULL, tcp_to_smd, NULL) != 0) {
-            perror("pthread_create tcp_to_smd");
             atomic_store(&g_sock, -1);
             close(sock);
             break;
@@ -379,45 +357,53 @@ int main(int argc, char** argv) {
         while (!g_stop && !g_quit) {
             int ready = poll(pfds, 2, 100);
             if (ready < 0 && errno == EINTR) continue;
-            if (ready < 0) {
-                perror("poll SMD");
-                break;
-            }
+            if (ready < 0) break;
             if (ready == 0) continue;
 
             for (int i = 0; i < 2; ++i) {
                 if (pfds[i].fd < 0) continue;
                 if (pfds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-                    fprintf(stderr, "SMD channel %d closed (0x%x)\n", i, pfds[i].revents);
                     g_stop = 1;
                     break;
                 }
                 if (!(pfds[i].revents & POLLIN)) continue;
 
-                ssize_t n = read(pfds[i].fd, pkt + 1, H4_MAX_FRAME - 1);
-                if (n < 0 && errno == EINTR) continue;
+                ssize_t n = read(pfds[i].fd, rx_buf[i] + rx_len[i], H4_MAX_FRAME - rx_len[i]);
+                if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
                 if (n <= 0) {
                     g_stop = 1;
                     break;
                 }
+                rx_len[i] += (size_t)n;
 
                 uint8_t type = (i == 0) ? 0x04 : 0x02;
-                size_t expected = (type == 0x04)
-                    ? (n < 2 ? 0 : 2u + pkt[2])
-                    : (n < 4 ? 0 : 4u + (size_t)pkt[3] + ((size_t)pkt[4] << 8));
+                size_t hdr_len = (i == 0) ? 2u : 4u;
 
-                if (expected == 0 || (size_t)n != expected) {
-                    fprintf(stderr, "Malformed SMD %s packet: got %ld, expected %zu\n",
-                            type == 0x04 ? "event" : "ACL", (long)n, expected);
-                    g_stop = 1;
-                    break;
-                }
+                while (rx_len[i] >= hdr_len) {
+                    size_t pkt_len = (i == 0)
+                        ? (2u + (size_t)rx_buf[0][1])
+                        : (4u + (size_t)rx_buf[1][2] + ((size_t)rx_buf[1][3] << 8));
 
-                pkt[0] = type;
-                if (write_all(sock, pkt, (size_t)n + 1) < 0) {
-                    g_stop = 1;
-                    break;
+                    if (pkt_len > H4_MAX_FRAME) {
+                        fprintf(stderr, "Oversized SMD packet (%zu bytes)\n", pkt_len);
+                        g_stop = 1;
+                        break;
+                    }
+                    if (rx_len[i] < pkt_len) break;
+
+                    tx_frame[0] = type;
+                    memcpy(tx_frame + 1, rx_buf[i], pkt_len);
+                    if (write_all(sock, tx_frame, 1u + pkt_len) < 0) {
+                        g_stop = 1;
+                        break;
+                    }
+
+                    rx_len[i] -= pkt_len;
+                    if (rx_len[i] > 0) {
+                        memmove(rx_buf[i], rx_buf[i] + pkt_len, rx_len[i]);
+                    }
                 }
+                if (g_stop) break;
             }
         }
 
@@ -432,7 +418,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    free(pkt);
+    free(rx_buf[0]);
+    free(rx_buf[1]);
+    free(tx_frame);
     vnd->op(BT_VND_OP_USERIAL_CLOSE, NULL);
     pwr = BT_VND_PWR_OFF;
     vnd->op(BT_VND_OP_POWER_CTRL, &pwr);

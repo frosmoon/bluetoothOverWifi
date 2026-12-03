@@ -4,6 +4,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,10 +57,10 @@ typedef struct {
   void (*cleanup)(void);
 } bt_vendor_interface_t;
 
-static volatile int fw_done = 0;
+static atomic_int fw_done = 0;
 static int uart_fd = -1;
-static volatile int net_fd = -1;
-static volatile int fw_failed = 0;
+static atomic_int net_fd = -1;
+static atomic_int fw_failed = 0;
 
 void log_info(const char *msg) { fprintf(stdout, "[+] %s\n", msg); }
 void log_err(const char *msg) { fprintf(stderr, "[-] %s: %s\n", msg, strerror(errno)); }
@@ -121,7 +122,7 @@ static int recv_exact_sock(int fd, uint8_t *buf, size_t len) {
 static int send_all_sock(int fd, const uint8_t *buf, size_t len) {
   size_t sent = 0;
   while (sent < len) {
-    ssize_t n = send(fd, buf + sent, len - sent, 0);
+    ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
     if (n < 0 && errno == EINTR)
       continue;
     if (n <= 0)
@@ -262,7 +263,15 @@ int main(int argc, char **argv) {
     return 1;
   }
   const char *win_ip = argv[1];
-  int win_port = atoi(argv[2]);
+  char *port_end = NULL;
+  errno = 0;
+  long parsed_port = strtol(argv[2], &port_end, 10);
+  if (errno != 0 || port_end == argv[2] || *port_end != '\0' ||
+      parsed_port < 1 || parsed_port > 65535) {
+    fprintf(stderr, "Invalid TCP port: %s\n", argv[2]);
+    return 1;
+  }
+  int win_port = (int)parsed_port;
 
   const char *paths[] = {"/vendor/lib/libbt-vendor-hisi.so",
                          "/vendor/lib/hw/libbt-vendor-hisi.so",
@@ -327,8 +336,11 @@ int main(int argc, char **argv) {
   vnd->op(BT_VND_OP_LPM_SET_MODE, &lpm_disable);
   vnd->op(BT_VND_OP_LPM_WAKE_SET_STATE, &wake_assert);
 
-  struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons(win_port)};
-  inet_pton(AF_INET, win_ip, &dst.sin_addr);
+  struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons((uint16_t)win_port)};
+  if (inet_pton(AF_INET, win_ip, &dst.sin_addr) != 1) {
+    fprintf(stderr, "Invalid IPv4 address: %s\n", win_ip);
+    return 1;
+  }
 
   for (;;) {
     net_fd = socket(AF_INET, SOCK_STREAM, 0);

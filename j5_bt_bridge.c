@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -74,7 +75,7 @@ static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
 static int g_fw_done = 0;
 static bt_vendor_op_result_t g_fw_res = BT_VND_OP_RESULT_FAIL;
-static volatile int g_stop = 0;
+static atomic_int g_stop = 0;
 static int g_sock = -1;
 static int g_fd_cmd = -1;
 static int g_fd_acl_out = -1;
@@ -111,11 +112,12 @@ static void read_bdaddr(uint8_t addr[6]) {
 static int write_all(int fd, const uint8_t* buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (n == 0) return -1;
         off += (size_t)n;
     }
     return 0;

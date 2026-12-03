@@ -28,11 +28,12 @@ struct sockaddr_hci {
 static int write_all(int fd, const uint8_t* buf, size_t len) {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (n == 0) return -1;
         off += (size_t)n;
     }
     return 0;

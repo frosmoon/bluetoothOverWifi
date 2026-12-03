@@ -14,7 +14,7 @@ function Run($exe, $argList) {
 $kits = "${env:ProgramFiles(x86)}\Windows Kits\10"
 $ver = Get-ChildItem "$kits\Include" -Directory |
     Where-Object { Test-Path "$($_.FullName)\km\ntddk.h" } |
-    Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
+    Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1 -ExpandProperty Name
 if (-not $ver) { throw "WDK headers (km\ntddk.h) not found under $kits\Include. Install the WDK." }
 $kmdf = $KmdfVersion
 if (-not (Test-Path "$kits\Include\wdf\kmdf\$kmdf")) {
@@ -57,7 +57,10 @@ Run link.exe @(
     "$obj\Driver.obj","ntoskrnl.lib","hal.lib","wdfldr.lib","wdfdriverentry.lib","BufferOverflowFastFailK.lib","wmilib.lib","wdmsec.lib")
 
 # --- package ---
-Copy-Item .\VirtualBth.inf $pkg\
+$packageInf = Join-Path $pkg 'VirtualBth.inf'
+$infText = Get-Content .\VirtualBth.inf -Raw
+$infText = $infText -replace '(?m)^KmdfLibraryVersion\s*=\s*[^\r\n]+', "KmdfLibraryVersion = $kmdf"
+Set-Content -Path $packageInf -Value $infText -Encoding Ascii
 Copy-Item .\install_driver.ps1 $pkg\ -ErrorAction SilentlyContinue
 Write-Host "Creating catalog..."
 Run "$kits\bin\$ver\x86\inf2cat.exe" @("/driver:$pkg","/os:10_X64")

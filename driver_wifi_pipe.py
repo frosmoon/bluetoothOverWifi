@@ -13,6 +13,24 @@ IOCTL_VBTH_BRIDGE_READ  = (0x8000 << 16) | (0 << 14) | (0x801 << 2) | 0
 IOCTL_VBTH_BRIDGE_WRITE = (0x8000 << 16) | (0 << 14) | (0x802 << 2) | 0
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.CreateFileW.restype = wintypes.HANDLE
+kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                 wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                 wintypes.HANDLE]
+kernel32.DeviceIoControl.restype = wintypes.BOOL
+kernel32.DeviceIoControl.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD,
+                                     ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
+
+
+def recv_exact(conn, size):
+    data = bytearray()
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
 
 def open_driver():
     handle = kernel32.CreateFileW(
@@ -25,7 +43,8 @@ def open_driver():
     return handle
 
 def driver_to_wifi(handle, conn):
-    out_buf = ctypes.create_string_buffer(2048)
+    # Driver transfer cap is 4096 bytes plus the 5-byte BTHX context header.
+    out_buf = ctypes.create_string_buffer(4101)
     bytes_ret = wintypes.DWORD(0)
     while True:
         ok = kernel32.DeviceIoControl(
@@ -44,26 +63,26 @@ def driver_to_wifi(handle, conn):
 def wifi_to_driver(handle, conn):
     bytes_ret = wintypes.DWORD(0)
     while True:
-        hdr = conn.recv(2)
-        if len(hdr) < 2:
+        hdr = recv_exact(conn, 2)
+        if hdr is None:
             break
         length = struct.unpack("!H", hdr)[0]
-        h4_frame = b""
-        while len(h4_frame) < length:
-            chunk = conn.recv(length - len(h4_frame))
-            if not chunk:
-                return
-            h4_frame += chunk
+        if length < 1:
+            break
+        h4_frame = recv_exact(conn, length)
+        if h4_frame is None:
+            break
 
         pkt_type = h4_frame[0]
         payload = h4_frame[1:]
         in_buf = struct.pack("<IB", len(payload), pkt_type) + payload
-        kernel32.DeviceIoControl(
+        if not kernel32.DeviceIoControl(
             handle, IOCTL_VBTH_BRIDGE_WRITE,
             in_buf, len(in_buf),
             None, 0,
             ctypes.byref(bytes_ret), None
-        )
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
 
 if __name__ == "__main__":
     drv = open_driver()

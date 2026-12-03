@@ -25,6 +25,21 @@ static int write_all(int fd, const uint8_t* buf, size_t len) {
             if (errno == EINTR) continue;
             return -1;
         }
+        if (n == 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int send_all(int sock, const uint8_t* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = send(sock, buf + off, len - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
         off += (size_t)n;
     }
     return 0;
@@ -89,7 +104,7 @@ int main(int argc, char** argv) {
     while (poll(pfds, 2, -1) > 0) {
         if (pfds[0].revents & POLLIN) {
             ssize_t n = read(ptmx, buf, sizeof(buf));
-            if (n <= 0 || write_all(sock, buf, (size_t)n) < 0) break;
+            if (n <= 0 || send_all(sock, buf, (size_t)n) < 0) break;
         }
         if (pfds[1].revents & POLLIN) {
             ssize_t n = read(sock, buf, sizeof(buf));

@@ -108,7 +108,14 @@ int main(int argc, char** argv) {
         if (pfds[0].revents & POLLIN) {
             ssize_t n = read(vhci, pkt, sizeof(pkt));
             if (n <= 0) { perror("read vhci"); break; }
-            if (write_all(sock, pkt, (size_t)n) < 0) { perror("write tcp"); break; }
+            // 1. Linux kernel (BlueZ) -> Phone (each read from /dev/vhci is 1 complete H4 packet)
+            if (pfds[0].revents & POLLIN) {
+                ssize_t n = read(vhci, pkt, sizeof(pkt));
+                if (n <= 0) { perror("read vhci"); break; }
+                if (pkt[0] == 0xFF) continue; // Ignore kernel HCI_VENDOR_PKT notification from /dev/vhci
+                if (write_all(sock, pkt, (size_t)n) < 0) { perror("write tcp"); break; }
+            }
+	    if (write_all(sock, pkt, (size_t)n) < 0) { perror("write tcp"); break; }
         }
 
         // 2. Phone -> Linux kernel (frame-aligned H4 reads so /dev/vhci gets 1 packet per write)

@@ -1,17 +1,17 @@
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
-#include <stdint.h>
 #include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <fcntl.h>
-#include <netinet/tcp.h>
 
 typedef enum {
   BT_VND_OP_POWER_CTRL,
@@ -200,6 +200,7 @@ static void *uart_to_tcp(void *arg) {
     perror("malloc UART H4 frame");
     return NULL;
   }
+  int rx_logged = 0;
   struct pollfd serial = {.fd = uart_fd, .events = POLLIN};
   while (net_fd >= 0) {
     int ready = poll(&serial, 1, 500);
@@ -242,12 +243,38 @@ static void *uart_to_tcp(void *arg) {
         fprintf(stderr, "Truncated/oversized UART ACL frame (%u bytes declared)\n", data_len);
         break;
       }
+    } else if (frame[0] == 0x03) {
+      if (uart_read_exact(frame + 1, 3) < 0) {
+        fprintf(stderr, "Truncated UART SCO header\n");
+        break;
+      }
+      frame_len = 4u + frame[3];
+      if (uart_read_exact(frame + 4, frame[3]) < 0) {
+        fprintf(stderr, "Truncated UART SCO body\n");
+        break;
+      }
+    } else if (frame[0] == 0x05) {
+      if (uart_read_exact(frame + 1, 4) < 0) {
+        fprintf(stderr, "Truncated UART ISO header\n");
+        break;
+      }
+      uint16_t data_len = (uint16_t)(frame[3] | ((uint16_t)(frame[4] & 0x3F) << 8));
+      frame_len = 5u + data_len;
+      if (frame_len > 1u + 4u + 0xFFFFu ||
+          uart_read_exact(frame + 5, data_len) < 0) {
+        fprintf(stderr, "Truncated/oversized UART ISO frame\n");
+        break;
+      }
     } else {
       fprintf(stderr, "Unsupported H4 packet type from UART: 0x%02X\n", frame[0]);
       break;
     }
+    if (rx_logged < 6) {
+      fprintf(stderr, "[RX UART->TCP] type=0x%02X len=%zu\n", frame[0], frame_len);
+      rx_logged++;
+    }
     if (send_all_sock(fd, frame, frame_len) < 0) {
-      log_err("send H4 frame to Windows");
+      log_err("send H4 frame to host");
       break;
     }
   }
@@ -259,7 +286,7 @@ static void *uart_to_tcp(void *arg) {
 
 int main(int argc, char **argv) {
   if (argc < 3) {
-    fprintf(stderr, "Usage: %s <WIN_IP> <PORT>\n", argv[0]);
+    fprintf(stderr, "Usage: %s <HOST_IP> <PORT>\n", argv[0]);
     return 1;
   }
   const char *win_ip = argv[1];
@@ -331,8 +358,9 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  uint8_t lpm_disable = 0; // BT_VND_LPM_DISABLE
-  uint8_t wake_assert = 1; // BT_VND_LPM_WAKE_ASSERT
+  // AOSP bt_vendor_lib.h: BT_VND_LPM_DISABLE = 0, BT_VND_LPM_WAKE_ASSERT = 0
+  uint8_t lpm_disable = 0;
+  uint8_t wake_assert = 0;
   vnd->op(BT_VND_OP_LPM_SET_MODE, &lpm_disable);
   vnd->op(BT_VND_OP_LPM_WAKE_SET_STATE, &wake_assert);
 
@@ -360,7 +388,7 @@ int main(int argc, char **argv) {
       sleep(2);
       continue;
     }
-    log_info("Connected to Windows host");
+    log_info("Connected to host");
 
     pthread_t tid;
     if (pthread_create(&tid, NULL, uart_to_tcp, NULL) != 0) {
@@ -375,6 +403,7 @@ int main(int argc, char **argv) {
       net_fd = -1;
       return 1;
     }
+    int tx_logged = 0;
     while (net_fd >= 0) {
       if (recv_exact_sock(net_fd, frame, 1) < 0)
         break;
@@ -393,9 +422,27 @@ int main(int argc, char **argv) {
         if (frame_len > 1u + 4u + 0xFFFFu ||
             recv_exact_sock(net_fd, frame + 5, data_len) < 0)
           break;
+      } else if (frame[0] == 0x03) {
+        if (recv_exact_sock(net_fd, frame + 1, 3) < 0)
+          break;
+        frame_len = 4u + frame[3];
+        if (recv_exact_sock(net_fd, frame + 4, frame[3]) < 0)
+          break;
+      } else if (frame[0] == 0x05) {
+        if (recv_exact_sock(net_fd, frame + 1, 4) < 0)
+          break;
+        uint16_t data_len = (uint16_t)(frame[3] | ((uint16_t)(frame[4] & 0x3F) << 8));
+        frame_len = 5u + data_len;
+        if (frame_len > 1u + 4u + 0xFFFFu ||
+            recv_exact_sock(net_fd, frame + 5, data_len) < 0)
+          break;
       } else {
-        fprintf(stderr, "Unsupported H4 packet type from Windows: 0x%02X\n", frame[0]);
+        fprintf(stderr, "Unsupported H4 packet type from host: 0x%02X\n", frame[0]);
         break;
+      }
+      if (tx_logged < 6) {
+        fprintf(stderr, "[TX TCP->UART] type=0x%02X len=%zu\n", frame[0], frame_len);
+        tx_logged++;
       }
       if (write_all_fd(uart_fd, frame, frame_len) < 0) {
         log_err("UART H4 packet write");

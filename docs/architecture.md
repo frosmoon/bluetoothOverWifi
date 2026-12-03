@@ -14,6 +14,7 @@ The socket is unauthenticated and unencrypted. The current setup assumes a trust
 - `pc.py` and `driver_wifi_pipe.py` are an older serial-port design with a two-byte network-order length prefix around each H4 frame. They do not use the raw H4-over-TCP framing in the maintained path.
 - `j5_bt_bridge.c` is a distinct Android SMD transport implementation for a different controller/platform.
 - `linux_bt_server.c` and `linux_bt_client.c` use Linux HCI user-channel sockets. `linux_bt_uart.c` attaches an HCI line discipline to a serial device and relays data to a TCP peer.
+- The Linux server/client parsers support H4 command, ACL, SCO, and ISO packet types. The UART bridge relays raw H4 bytes and can bind to a selected IPv4 address.
 - `VirtualBth.vcxproj` is the Visual Studio KMDF project; `build_driver.ps1` provides a separate direct compiler/linker packaging flow.
 - `android.java` is a zero-byte placeholder.
 

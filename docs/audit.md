@@ -23,7 +23,11 @@ This is a source review, not a runtime or Windows kernel verification. The chang
 ## Other defects and limitations found
 
 - `j5_bt_bridge.c` reports firmware configuration completion but proceeds to open SMD channels even after timeout or a failure result. That can start with an uninitialized controller. It is an experimental path and was not changed as part of the maintained Huawei flow.
-- The Linux bridge programs parse ports using `atoi` and narrow them to 16 bits without validation. Invalid or out-of-range values can bind/connect to an unintended port.
-- `linux_bt_uart.c`, `linux_bt_client.c`, and `linux_bt_server.c` accept one connection and exit after disconnect; they are not reconnecting servers/clients. This is a reliability limitation, not data corruption.
+- Linux bridge command-line ports and the server HCI index are now parsed as bounded decimal integers. IPv4 arguments accepted by the server and UART listener are validated with `inet_pton` before use.
+- `linux_bt_server.c` and `linux_bt_client.c` now parse HCI ISO (`0x05`) frames in addition to command, ACL, and SCO packets. ISO packet behavior with real Bluetooth 5.2+ hardware remains unvalidated.
+- `linux_bt_server.c` now sends HCI_Reset after binding the local user channel and retries transient `EBUSY` errors while the kernel releases the adapter.
+- `linux_bt_uart.c` accepts an optional bind IPv4 address; sample systemd units restart the UART listener after disconnects and keep the HCI client supervised. They still need installation-specific paths/IP values.
+- The UART program itself accepts one connection and exits after disconnect; its sample systemd unit restarts it. The server retries its outbound TCP connection internally.
 - `start_bridge.ps1` selects the first non-loopback IPv4 address. On machines with multiple active network adapters, it can print an address the phone cannot reach.
-- No tests or target builds were run as part of this review. Existing untracked executable `linux_bt_uart` was left untouched.
+- Sustained ACL/OBEX/L2CAP and low-latency GATT/LE Audio traffic have not been stress-tested over Wi-Fi or WAN.
+- No tests or target-device builds were run as part of this review. The three Linux C files passed GCC syntax-only checks; this does not validate Bluetooth runtime behavior. Existing untracked Linux executables were left out of the changes.

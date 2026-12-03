@@ -1,0 +1,16 @@
+[Unit]
+Description=Bluetooth HCI TCP to UART bridge listener
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/linux-bt-uart
+ExecStart=/usr/local/sbin/linux_bt_uart ${PORT} ${BIND_IP}
+Restart=always
+RestartSec=2
+User=root
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

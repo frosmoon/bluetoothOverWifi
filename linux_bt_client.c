@@ -12,6 +12,18 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#define H4_MAX_FRAME (1u + 4u + 0xFFFFu)
+
+static int parse_port(const char* value, int* port) {
+    char* end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0 || parsed > 65535)
+        return -1;
+    *port = (int)parsed;
+    return 0;
+}
+
 static int write_all(int fd, const uint8_t* buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -40,7 +52,11 @@ static int read_exact(int fd, uint8_t* buf, size_t len) {
 }
 
 int main(int argc, char** argv) {
-    int port = (argc > 1) ? atoi(argv[1]) : 9000;
+    int port = 9000;
+    if (argc > 2 || (argc > 1 && parse_port(argv[1], &port) < 0)) {
+        fprintf(stderr, "Usage: %s [port] (port must be 1-65535)\n", argv[0]);
+        return 1;
+    }
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }
@@ -86,7 +102,7 @@ int main(int argc, char** argv) {
         { .fd = sock, .events = POLLIN },
     };
 
-    uint8_t pkt[4096];
+    uint8_t pkt[H4_MAX_FRAME];
     while (poll(pfds, 2, -1) > 0) {
         // 1. Linux kernel (BlueZ) -> Phone (each read from /dev/vhci is 1 complete H4 packet)
         if (pfds[0].revents & POLLIN) {
@@ -121,6 +137,12 @@ int main(int argc, char** argv) {
                 uint8_t len = pkt[3];
                 if (len > 0 && read_exact(sock, pkt + 4, len) < 0) break;
                 total = 4 + (size_t)len;
+            } else if (ptype == 0x05) { // HCI ISO: [0x05][handle/flags][len:14][payload]
+                if (read_exact(sock, pkt + 1, 4) < 0) break;
+                uint16_t len = (uint16_t)(pkt[3] | ((pkt[4] & 0x3F) << 8));
+                total = 5 + (size_t)len;
+                if (total > sizeof(pkt) ||
+                    (len > 0 && read_exact(sock, pkt + 5, len) < 0)) break;
             } else {
                 fprintf(stderr, "Invalid H4 type from phone: 0x%02x\n", ptype);
                 break;

@@ -50,6 +50,14 @@ su -c "service call bluetooth_manager 8; killall -9 com.android.bluetooth 2>/dev
 
 The phone bridge opens the Huawei vendor Bluetooth library/UART, loads controller firmware, then connects to Windows. Once connected, Windows should enumerate the virtual radio and begin HCI initialization. Pairing and discovery only work after that initialization succeeds.
 
+## Linux bridge experiments
+
+`linux_bt_server.c` is a TCP client that takes over a local HCI adapter through `HCI_CHANNEL_USER`; `linux_bt_uart.c` listens for that TCP connection and attaches a UART HCI line discipline to a PTY. These tools are experimental and separate from the maintained Windows/Huawei path. They now parse HCI ISO frames, but have not been stress-tested with LE Audio.
+
+Build them on the Linux hosts with the system C compiler, then install the binaries at `/usr/local/sbin/linux_bt_server` and `/usr/local/sbin/linux_bt_uart`. Example systemd units and environment files are in [`systemd/`](systemd/). Copy the service files into `/etc/systemd/system/`, copy the corresponding `.env.example` files to `/etc/default/linux-bt-uart` and `/etc/default/linux-bt-server`, edit the IP addresses and adapter index, then run `systemctl daemon-reload` and enable/start the services.
+
+Set `BIND_IP` to the listener host's Tailscale IPv4 address to avoid listening on every interface. The TCP protocol itself still has no authentication or encryption; use Tailscale ACLs to restrict which peer can connect. Do not expose port 9000 to untrusted Wi-Fi or the public Internet.
+
 ## Known limits
 
 - This is experimental and currently targeted at a rooted Huawei phone with the expected HiSilicon vendor library and UART.

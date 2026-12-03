@@ -17,6 +17,16 @@
 #define HCIUARTSETPROTO _IOW('U', 200, int)
 #define HCI_UART_H4 0
 
+static int parse_port(const char* value, int* port) {
+    char* end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed == 0 || parsed > 65535)
+        return -1;
+    *port = (int)parsed;
+    return 0;
+}
+
 static int write_all(int fd, const uint8_t* buf, size_t len) {
     size_t off = 0;
     while (off < len) {
@@ -46,7 +56,12 @@ static int send_all(int sock, const uint8_t* buf, size_t len) {
 }
 
 int main(int argc, char** argv) {
-    int port = (argc > 1) ? atoi(argv[1]) : 9000;
+    int port = 9000;
+    if (argc > 3 || (argc > 1 && parse_port(argv[1], &port) < 0)) {
+        fprintf(stderr, "Usage: %s [port] [bind_ipv4] (port must be 1-65535)\n", argv[0]);
+        return 1;
+    }
+    const char* bind_ip = (argc > 2) ? argv[2] : "0.0.0.0";
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0) { perror("socket"); return 1; }
@@ -55,12 +70,16 @@ int main(int argc, char** argv) {
 
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = INADDR_ANY;
+    if (inet_pton(AF_INET, bind_ip, &sa.sin_addr) != 1) {
+        fprintf(stderr, "Invalid bind IPv4 address: %s\n", bind_ip);
+        close(srv);
+        return 1;
+    }
     sa.sin_port = htons((uint16_t)port);
 
     if (bind(srv, (struct sockaddr*)&sa, sizeof(sa)) < 0) { perror("bind"); return 1; }
     if (listen(srv, 1) < 0) { perror("listen"); return 1; }
-    printf("Listening for phone on 0.0.0.0:%d...\n", port);
+    printf("Listening for peer on %s:%d...\n", bind_ip, port);
 
     struct sockaddr_in peer;
     socklen_t plen = sizeof(peer);

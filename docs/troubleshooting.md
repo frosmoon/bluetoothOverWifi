@@ -28,3 +28,5 @@
 ## Legacy Linux/serial tools
 
 The Linux and virtual-COM files use different framing and platform assumptions. Use the maintained README path for the Windows/Huawei setup; consult source comments and the specific Linux environment before attempting the experimental tools.
+
+For the Linux TCP pair, inspect `systemd/` for restart-on-disconnect service examples. Bind the listener to its Tailscale IPv4 address and use Tailscale ACLs to limit peers. The TCP bridge has no built-in authentication.

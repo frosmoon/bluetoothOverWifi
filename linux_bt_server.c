@@ -18,12 +18,22 @@
 #define BTPROTO_HCI      1
 #define HCI_CHANNEL_USER 1
 #define HCIDEVDOWN       _IOW('H', 202, int)
+#define H4_MAX_FRAME     (1u + 4u + 0xFFFFu)
 
 struct sockaddr_hci {
     sa_family_t    hci_family;
     unsigned short hci_dev;
     unsigned short hci_channel;
 };
+
+static int parse_uint(const char* value, unsigned long max, unsigned long* result) {
+    char* end = NULL;
+    errno = 0;
+    unsigned long parsed = strtoul(value, &end, 10);
+    if (errno != 0 || end == value || *end != '\0' || parsed > max) return -1;
+    *result = parsed;
+    return 0;
+}
 
 static int write_all(int fd, const uint8_t* buf, size_t len) {
     size_t off = 0;
@@ -53,31 +63,62 @@ static int read_exact(int fd, uint8_t* buf, size_t len) {
 }
 
 static int open_hci_user(uint16_t dev_id) {
-    int fd = socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
-    if (fd < 0) {
-        perror("socket(AF_BLUETOOTH)");
-        return -1;
-    }
-
-    // Adapter must be DOWN before binding HCI_CHANNEL_USER
-    if (ioctl(fd, HCIDEVDOWN, (int)dev_id) < 0 && errno != EALREADY) {
-        perror("ioctl(HCIDEVDOWN)");
-        close(fd);
-        return -1;
-    }
-
     struct sockaddr_hci addr = {0};
     addr.hci_family  = AF_BLUETOOTH;
     addr.hci_dev     = dev_id;
     addr.hci_channel = HCI_CHANNEL_USER;
 
-    if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind(HCI_CHANNEL_USER)");
+    // A previous process may have just closed the user channel. Let the
+    // kernel release the device before giving up on a reconnect.
+    for (int attempt = 0; attempt < 10; ++attempt) {
+        int fd = socket(AF_BLUETOOTH, SOCK_RAW, BTPROTO_HCI);
+        if (fd < 0) {
+            perror("socket(AF_BLUETOOTH)");
+            return -1;
+        }
+
+        // Adapter must be DOWN before binding HCI_CHANNEL_USER.
+        if (ioctl(fd, HCIDEVDOWN, (int)dev_id) < 0 && errno != EALREADY) {
+            int saved_errno = errno;
+            close(fd);
+            if (saved_errno == EBUSY && attempt < 9) {
+                fprintf(stderr, "HCIDEVDOWN busy; retrying (%d/10)\n", attempt + 1);
+                usleep(200000);
+                continue;
+            }
+            errno = saved_errno;
+            perror("ioctl(HCIDEVDOWN)");
+            return -1;
+        }
+
+        if (bind(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+            // Reset stale scan/advertising state left by the previous host.
+            // The Command Complete event is delivered through this same HCI
+            // user channel to the remote host.
+            static const uint8_t reset_cmd[] = {0x01, 0x03, 0x0C, 0x00};
+            ssize_t written = write(fd, reset_cmd, sizeof(reset_cmd));
+            if (written == (ssize_t)sizeof(reset_cmd))
+                return fd;
+            if (written >= 0) errno = EIO;
+            perror("write(HCI_Reset)");
+            close(fd);
+            return -1;
+        }
+
+        int saved_errno = errno;
         close(fd);
+        if (saved_errno == EBUSY && attempt < 9) {
+            fprintf(stderr, "HCI_CHANNEL_USER busy; retrying (%d/10)\n", attempt + 1);
+            usleep(200000);
+            continue;
+        }
+        errno = saved_errno;
+        perror("bind(HCI_CHANNEL_USER)");
         return -1;
     }
-
-    return fd;
+    errno = EBUSY;
+    perror("bind(HCI_CHANNEL_USER) after retries");
+    return -1;
 }
 
 int main(int argc, char** argv) {
@@ -87,8 +128,15 @@ int main(int argc, char** argv) {
     }
 
     const char* host = argv[1];
-    int port         = (argc > 2) ? atoi(argv[2]) : 9000;
-    uint16_t dev_id  = (argc > 3) ? (uint16_t)atoi(argv[3]) : 0;
+    unsigned long parsed_port = 9000;
+    unsigned long parsed_dev_id = 0;
+    if (argc > 4 || (argc > 2 && parse_uint(argv[2], 65535, &parsed_port) < 0) ||
+        parsed_port == 0 || (argc > 3 && parse_uint(argv[3], 65535, &parsed_dev_id) < 0)) {
+        fprintf(stderr, "Invalid port or HCI index\n");
+        return 1;
+    }
+    int port = (int)parsed_port;
+    uint16_t dev_id = (uint16_t)parsed_dev_id;
 
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
@@ -129,7 +177,7 @@ int main(int argc, char** argv) {
             { .fd = sock,   .events = POLLIN },
         };
 
-        uint8_t buf[4096];
+        uint8_t buf[H4_MAX_FRAME];
         while (poll(pfds, 2, -1) > 0) {
             // 1. Physical Bluetooth radio -> Remote Linux client
             if (pfds[0].revents & POLLIN) {
@@ -160,6 +208,12 @@ int main(int argc, char** argv) {
                     uint8_t len = buf[3];
                     if (len > 0 && read_exact(sock, buf + 4, len) < 0) break;
                     total = 4 + (size_t)len;
+                } else if (ptype == 0x05) { // HCI ISO: [0x05][handle/flags][len:14][payload]
+                    if (read_exact(sock, buf + 1, 4) < 0) break;
+                    uint16_t len = (uint16_t)(buf[3] | ((buf[4] & 0x3F) << 8));
+                    total = 5 + (size_t)len;
+                    if (total > sizeof(buf) ||
+                        (len > 0 && read_exact(sock, buf + 5, len) < 0)) break;
                 } else {
                     fprintf(stderr, "[-] Invalid H4 packet type from client: 0x%02x\n", ptype);
                     break;

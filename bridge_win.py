@@ -542,6 +542,8 @@ def win_to_phone(h_read, conn, stop_event, session_handle):
                         raise IoCancelled()
 
                 send_all(conn, bytes((h4_type,)) + payload, stop_event)
+                if h4_type == 0x02:
+                    stop_event.wait(0.003)
             except IoCancelled:
                 break
             except Exception as e:
@@ -654,6 +656,21 @@ def main():
             conn.setblocking(False)
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
+            # Restart driver queues and enumerate the virtual radio BEFORE
+            # parking IOCTL_VBTH_BRIDGE_READ so BridgeReadQueue is not purged.
+            try:
+                ioctl(h_write, IOCTL_VBTH_BRIDGE_ENABLE_RADIO, struct.pack("<I", 1),
+                      out_size=0, session_handle=session_handle)
+            except Exception as e:
+                if not isinstance(e, IoCancelled):
+                    logger.error("Failed to activate the virtual Bluetooth radio: %s", e)
+                conn.close()
+                kernel32.CloseHandle(session_handle)
+                with _session_handle_lock:
+                    _active_session_handle = None
+                    _active_session_event = None
+                continue
+
             t1 = threading.Thread(target=win_to_phone,
                                   args=(h_read, conn, stop_event, session_handle), daemon=True)
             t2 = threading.Thread(target=phone_to_win,
@@ -661,17 +678,6 @@ def main():
 
             t1.start()
             t2.start()
-
-            # Let the Windows-to-phone thread park a bridge READ before the
-            # Bluetooth child is enumerated and Windows starts HCI traffic.
-            stop_event.wait(0.1)
-            try:
-                ioctl(h_write, IOCTL_VBTH_BRIDGE_ENABLE_RADIO, struct.pack("<I", 1),
-                      out_size=0, session_handle=session_handle)
-            except Exception as e:
-                if not isinstance(e, IoCancelled):
-                    logger.error("Failed to activate the virtual Bluetooth radio: %s", e)
-                request_session_stop(stop_event, session_handle, conn)
 
             while not stop_event.wait(0.05) and not _process_stop.is_set():
                 pass

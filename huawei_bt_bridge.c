@@ -463,6 +463,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[TX TCP->UART] type=0x%02X len=%zu\n", frame[0], frame_len);
         tx_logged++;
       }
+      if (frame[0] == 0x02) {
+        usleep(3000); // 3 ms pacing prevents UART RX overflow on burst L2CAP/ACL frames
+      }
       if (write_all_fd(uart_fd, frame, frame_len) < 0) {
         log_err("UART H4 packet write");
         break;

@@ -30,9 +30,8 @@ Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "   Bluetooth Over Wifi - PC Bridge" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "1. Ensure the driver is installed (run .\install_driver.ps1)"
-Write-Host "2. On your phone (rooted, in Termux):"
-Write-Host "   $ clang huawei_bt_bridge.c -o huawei_bt_bridge -ldl -lpthread"
-Write-Host "   # su -c 'LD_LIBRARY_PATH=/vendor/lib:/vendor/lib/hw:/system/lib:/system/lib/hw ./huawei_bt_bridge $ip 9000'"
+Write-Host "2. In Termux, install ndk-multilib and compile for 32-bit ARM (see README.md)."
+Write-Host ('3. On the rooted phone, run: su -c "service call bluetooth_manager 8; killall -9 com.android.bluetooth 2>/dev/null; sleep 1; LD_LIBRARY_PATH=/vendor/lib:/vendor/lib/hw:/system/lib:/system/lib/hw ./huawei_bt_bridge {0} 9000"' -f $ip)
 Write-Host "========================================"
 Write-Host "Waiting for phone connection on $ip`:9000..."
 

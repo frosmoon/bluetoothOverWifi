@@ -19,6 +19,8 @@ typedef enum {
   BT_VND_OP_USERIAL_OPEN,
   BT_VND_OP_USERIAL_CLOSE,
   BT_VND_OP_GET_LPM_IDLE_TIMEOUT,
+  BT_VND_OP_LPM_SET_MODE,
+  BT_VND_OP_LPM_WAKE_SET_STATE,
   BT_VND_OP_SET_AUDIO_STATE,
   BT_VND_OP_EPILOG
 } bt_vendor_opcode_t;
@@ -319,6 +321,11 @@ int main(int argc, char **argv) {
   if (!fw_done || fw_failed) {
     return 1;
   }
+
+  uint8_t lpm_disable = 0; // BT_VND_LPM_DISABLE
+  uint8_t wake_assert = 1; // BT_VND_LPM_WAKE_ASSERT
+  vnd->op(BT_VND_OP_LPM_SET_MODE, &lpm_disable);
+  vnd->op(BT_VND_OP_LPM_WAKE_SET_STATE, &wake_assert);
 
   struct sockaddr_in dst = {.sin_family = AF_INET, .sin_port = htons(win_port)};
   inet_pton(AF_INET, win_ip, &dst.sin_addr);

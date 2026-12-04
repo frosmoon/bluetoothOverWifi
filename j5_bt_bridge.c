@@ -77,6 +77,7 @@ static atomic_int g_sock = -1;
 static int g_fd_cmd = -1;
 static int g_fd_evt = -1;
 static int g_fd_acl_out = -1;
+static uint8_t g_bdaddr[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
 
 #define H4_MAX_FRAME (1u + 4u + 0xFFFFu)
 
@@ -120,40 +121,104 @@ static uint8_t on_xmit(uint16_t opcode, void* p_buf, void (*p_cback)(void*)) {
     HC_BT_HDR* hdr = (HC_BT_HDR*)p_buf;
     if (write_smd_packet(g_fd_cmd, hdr->data + hdr->offset, hdr->len, "fw-cmd") < 0) return 0;
 
-    struct pollfd pfd = { .fd = g_fd_evt, .events = POLLIN };
-    if (poll(&pfd, 1, 2000) <= 0 || !(pfd.revents & POLLIN)) {
-        fprintf(stderr, "FW_CFG xmit timeout waiting for event\n");
-        return 0;
-    }
-
-    uint8_t evt_buf[512];
-    ssize_t n = read(g_fd_evt, evt_buf, sizeof(evt_buf));
-    if (n < 2) return 0;
-
-    if (p_cback) {
-        HC_BT_HDR* evt = (HC_BT_HDR*)on_alloc((int)(sizeof(HC_BT_HDR) + (size_t)n));
-        if (evt) {
-            evt->event = 0x1000;
-            evt->len = (uint16_t)n;
-            evt->offset = 0;
-            evt->layer_specific = 0;
-            memcpy(evt->data, evt_buf, (size_t)n);
-            p_cback(evt);
+    while (1) {
+        struct pollfd pfd = { .fd = g_fd_evt, .events = POLLIN };
+        if (poll(&pfd, 1, 2000) <= 0 || !(pfd.revents & POLLIN)) {
+            fprintf(stderr, "FW_CFG xmit timeout waiting for event\n");
+            return 0;
         }
+
+        uint8_t evt_buf[512];
+        ssize_t n = read(g_fd_evt, evt_buf, sizeof(evt_buf));
+        if (n < 2) return 0;
+
+        // Skip Qualcomm 0xFF vendor debug events so FW_CFG receives the real Command Complete
+        if (evt_buf[0] == 0xFF) continue;
+
+        if (p_cback) {
+            HC_BT_HDR* evt = (HC_BT_HDR*)on_alloc((int)(sizeof(HC_BT_HDR) + (size_t)n));
+            if (evt) {
+                evt->event = 0x1000;
+                evt->len = (uint16_t)n;
+                evt->offset = 0;
+                evt->layer_specific = 0;
+                memcpy(evt->data, evt_buf, (size_t)n);
+                p_cback(evt);
+            }
+        }
+        return 1;
     }
-    return 1;
+}
+
+static bool parse_mac(FILE* f, uint8_t addr[6]) {
+    if (!f) return false;
+    unsigned int b[6];
+    bool ok = (fscanf(f, " %x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6);
+    if (ok) {
+        for (int i = 0; i < 6; i++) addr[i] = (uint8_t)b[i];
+    }
+    return ok;
 }
 
 static void read_bdaddr(uint8_t addr[6]) {
-    uint8_t def[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+    uint8_t def[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
     memcpy(addr, def, 6);
+
     FILE* f = fopen("/efs/bluetooth/bt_addr", "r");
-    if (!f) return;
-    unsigned int b[6];
-    if (fscanf(f, "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2], &b[3], &b[4], &b[5]) == 6) {
-        for (int i = 0; i < 6; i++) addr[i] = (uint8_t)b[i];
+    if (f) {
+        bool ok = parse_mac(f, addr);
+        fclose(f);
+        if (ok) return;
     }
-    fclose(f);
+    f = popen("getprop ro.boot.btmacaddr", "r");
+    if (f) {
+        parse_mac(f, addr);
+        pclose(f);
+    }
+}
+
+static size_t sanitize_hci_event(uint8_t* tx_frame, size_t out_len) {
+    // tx_frame layout: [0]=0x04, [1]=evt_code, [2]=param_len, [3]=num_pkts, [4..5]=opcode, [6]=status, [7..]=payload
+    if (out_len < 7 || tx_frame[1] != 0x0E) return out_len;
+
+    uint16_t opcode = (uint16_t)(tx_frame[4] | ((uint16_t)tx_frame[5] << 8));
+    uint8_t status = tx_frame[6];
+
+    if (status != 0x00) {
+        printf("[HCI ERR] opcode=0x%04X status=0x%02X\n", opcode, status);
+    }
+
+    // Ensure Read_BD_ADDR (0x1009) never returns 00:00:00:00:00:00 (LSB-first on wire)
+    if (opcode == 0x1009 && status == 0x00 && out_len >= 13) {
+        bool all_zero = true;
+        for (int i = 0; i < 6; i++) {
+            if (tx_frame[7 + i] != 0x00) all_zero = false;
+        }
+        if (all_zero) {
+            for (int i = 0; i < 6; i++) tx_frame[7 + i] = g_bdaddr[5 - i];
+            printf("[HCI FIX] Replaced zero BD_ADDR with %02x:%02x:%02x:%02x:%02x:%02x\n",
+                   g_bdaddr[0], g_bdaddr[1], g_bdaddr[2], g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
+        }
+    }
+    // Spoof optional BT 4.1 init commands if unsupported on WCN3620
+    else if (opcode == 0x0C6D && status != 0x00) { // Write_LE_Host_Support
+        tx_frame[2] = 4;
+        tx_frame[6] = 0x00;
+        out_len = 7;
+    } else if ((opcode == 0x0C58 || opcode == 0x2007) && status != 0x00) { // Read Tx Power
+        tx_frame[2] = 5;
+        tx_frame[6] = 0x00;
+        tx_frame[7] = 0x04;
+        out_len = 8;
+    } else if (opcode == 0x201C && (status != 0x00 || out_len < 15)) { // LE_Read_Supported_States
+        static const uint8_t le_states[8] = {0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00, 0x00, 0x00};
+        tx_frame[2] = 12;
+        tx_frame[6] = 0x00;
+        memcpy(tx_frame + 7, le_states, 8);
+        out_len = 15;
+    }
+
+    return out_len;
 }
 
 static int write_all(int fd, const uint8_t* buf, size_t len) {
@@ -254,10 +319,9 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    uint8_t bdaddr[6];
-    read_bdaddr(bdaddr);
+    read_bdaddr(g_bdaddr);
     printf("BD_ADDR: %02x:%02x:%02x:%02x:%02x:%02x\n",
-           bdaddr[0], bdaddr[1], bdaddr[2], bdaddr[3], bdaddr[4], bdaddr[5]);
+           g_bdaddr[0], g_bdaddr[1], g_bdaddr[2], g_bdaddr[3], g_bdaddr[4], g_bdaddr[5]);
 
     bt_vendor_callbacks_t cbs = {
         .size = sizeof(bt_vendor_callbacks_t),
@@ -271,7 +335,7 @@ int main(int argc, char** argv) {
         .epilog_cb = on_noop_res,
     };
 
-    if (vnd->init(&cbs, bdaddr) != 0) {
+    if (vnd->init(&cbs, g_bdaddr) != 0) {
         fprintf(stderr, "vnd->init failed\n");
         return 1;
     }
@@ -317,7 +381,7 @@ int main(int argc, char** argv) {
     vnd->op(BT_VND_OP_SET_LPM_MODE, &lpm);
 
     uint8_t* rx_buf[2] = { malloc(H4_MAX_FRAME), malloc(H4_MAX_FRAME) };
-    uint8_t* tx_frame = malloc(H4_MAX_FRAME + 1u);
+    uint8_t* tx_frame = malloc(H4_MAX_FRAME + 16u);
     if (!rx_buf[0] || !rx_buf[1] || !tx_frame) g_quit = 1;
 
     while (!g_quit) {
@@ -391,11 +455,17 @@ int main(int argc, char** argv) {
                     }
                     if (rx_len[i] < pkt_len) break;
 
-                    tx_frame[0] = type;
-                    memcpy(tx_frame + 1, rx_buf[i], pkt_len);
-                    if (write_all(sock, tx_frame, 1u + pkt_len) < 0) {
-                        g_stop = 1;
-                        break;
+                    // Drop Qualcomm 0xFF vendor debug events on /dev/smd3
+                    if (!(i == 0 && rx_buf[0][0] == 0xFF)) {
+                        tx_frame[0] = type;
+                        memcpy(tx_frame + 1, rx_buf[i], pkt_len);
+                        size_t out_len = 1u + pkt_len;
+                        if (i == 0) out_len = sanitize_hci_event(tx_frame, out_len);
+
+                        if (write_all(sock, tx_frame, out_len) < 0) {
+                            g_stop = 1;
+                            break;
+                        }
                     }
 
                     rx_len[i] -= pkt_len;

@@ -3,9 +3,9 @@
 ## Windows does not expose the virtual radio
 
 - Confirm `driver/pkg/VirtualBth.inf` and `driver/pkg/VirtualBth.sys` came from the same generated package directory and installation completed without an error.
+- Verify Windows test-signing mode is enabled (`bcdedit /set testsigning on` + reboot) if Windows blocks the test-signed driver.
 - Check Device Manager for the root `VirtualBth` bus device and the Bluetooth child. The Python bridge enables the child only after a phone TCP session starts.
 - Inspect the output of `pc/bridge_win.py` for driver-open errors, failed IOCTLs, or a failed radio activation.
-- The repository has not been built or run against Windows in this development environment; WDK build and target-machine checks are required.
 
 ## Phone cannot connect
 
@@ -16,18 +16,17 @@
 
 ## Phone bridge fails before connecting
 
-- Verify the executable is 32-bit ARM for the documented Huawei library and that it can load the vendor library under the supplied `LD_LIBRARY_PATH`.
-- Confirm Bluetooth was stopped before starting this standalone vendor-library client, so the vendor library can access its UART.
-- Firmware configuration has a 60-second callback wait. Failure or timeout ends startup before TCP connection.
+- Verify the executable matches the target ABI (32-bit ARM for the documented Huawei and J5 vendor libraries) and can load the vendor `.so` under `LD_LIBRARY_PATH`.
+- Confirm Android Bluetooth was stopped before starting the bridge (`service call bluetooth_manager 8; killall -9 com.android.bluetooth`), so the vendor library has exclusive access to the UART or SMD channels.
+- Firmware configuration has a callback wait (60s on Huawei, 5s on J5). Failure or timeout prevents clean controller startup.
 
 ## Connection works but discovery/pairing fails
 
 - Read the HCI command/event logs from `pc/bridge_win.py`; controller command failures and ACL credit exhaustion are logged.
 - Check the controller's advertised ACL buffer sizes against the driver's 4096-byte transfer limit.
-- Discovery only works after Windows HCI initialization succeeds. This bridge does not implement SCO/audio packet forwarding.
+- Discovery only works after host HCI initialization succeeds. This bridge does not implement SCO/audio packet forwarding.
 
-## Legacy Linux/serial tools
+## Linux tools
 
-The Linux and virtual-COM files use different framing and platform assumptions. Use the maintained README path for the Windows/Huawei setup; consult source comments and the specific Linux environment before attempting the experimental tools.
-
-For the Linux TCP pair, inspect `linux/systemd/` for restart-on-disconnect service examples. Bind the listener to its Tailscale IPv4 address and use Tailscale ACLs to limit peers. The TCP bridge has no built-in authentication.
+- `linux/linux_bt_client.c` uses `/dev/vhci` (`sudo modprobe hci_vhci`) and speaks the exact same raw H4-over-TCP framing as the Android bridges.
+- For the Linux-to-Linux TCP pair (`linux_bt_server` + `linux_bt_uart`), inspect `linux/systemd/` for restart-on-disconnect service examples. Bind the listener to a Tailscale/VPN IPv4 address because the TCP stream has no built-in authentication.

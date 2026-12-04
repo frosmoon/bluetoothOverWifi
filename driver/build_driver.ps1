@@ -1,9 +1,8 @@
 # Builds VirtualBth.sys with plain cl/link (no WDK Visual Studio integration needed),
-# generates the catalog, signs with a test cert. Output: .\pkg\
+# generates the catalog, signs with a test cert. Output: pkg\ beside this script.
 param([string]$KmdfVersion = "1.33")
 
 $ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
 
 function Run($exe, $argList) {
     & $exe @argList
@@ -35,7 +34,11 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     }
 }
 
-$obj = ".\build"; $pkg = ".\pkg"
+$obj = Join-Path $PSScriptRoot "build"
+$pkg = Join-Path $PSScriptRoot "pkg"
+$driverSource = Join-Path $PSScriptRoot "Driver.c"
+$infSource = Join-Path $PSScriptRoot "VirtualBth.inf"
+$installerSource = Join-Path $PSScriptRoot "install_driver.ps1"
 New-Item -ItemType Directory -Force $obj, $pkg | Out-Null
 Remove-Item "$pkg\*" -Force -ErrorAction SilentlyContinue
 
@@ -46,22 +49,22 @@ Run cl.exe @(
     "/D_WIN64","/D_AMD64_","/DAMD64","/DNDEBUG","/D_UNICODE","/DUNICODE",
     "/DKMDF_VERSION_MAJOR=$kmdfMajor","/DKMDF_VERSION_MINOR=$kmdfMinor",
     "/I$kits\Include\$ver\km","/I$kits\Include\$ver\km\crt","/I$kits\Include\$ver\shared","/I$kits\Include\wdf\kmdf\$kmdf",
-    "/Fo$obj\","/Fd$obj\vc.pdb","Driver.c")
+    "/Fo$($obj)\","/Fd$(Join-Path $obj 'vc.pdb')",$driverSource)
 
 # --- link ---
 Write-Host "Linking..."
 Run link.exe @(
-    "/nologo","/OUT:$pkg\VirtualBth.sys","/MACHINE:X64","/DRIVER","/SUBSYSTEM:NATIVE","/ENTRY:FxDriverEntry",
-    "/NODEFAULTLIB","/RELEASE","/DEBUG","/PDB:$obj\VirtualBth.pdb",
+    "/nologo","/OUT:$(Join-Path $pkg 'VirtualBth.sys')","/MACHINE:X64","/DRIVER","/SUBSYSTEM:NATIVE","/ENTRY:FxDriverEntry",
+    "/NODEFAULTLIB","/RELEASE","/DEBUG","/PDB:$(Join-Path $obj 'VirtualBth.pdb')",
     "/LIBPATH:$kits\Lib\$ver\km\x64","/LIBPATH:$kits\Lib\wdf\kmdf\x64\$kmdf",
-    "$obj\Driver.obj","ntoskrnl.lib","hal.lib","wdfldr.lib","wdfdriverentry.lib","BufferOverflowFastFailK.lib","wmilib.lib","wdmsec.lib")
+    (Join-Path $obj 'Driver.obj'),"ntoskrnl.lib","hal.lib","wdfldr.lib","wdfdriverentry.lib","BufferOverflowFastFailK.lib","wmilib.lib","wdmsec.lib")
 
 # --- package ---
 $packageInf = Join-Path $pkg 'VirtualBth.inf'
-$infText = Get-Content .\VirtualBth.inf -Raw
+$infText = Get-Content $infSource -Raw
 $infText = $infText -replace '(?m)^KmdfLibraryVersion\s*=\s*[^\r\n]+', "KmdfLibraryVersion = $kmdf"
 Set-Content -Path $packageInf -Value $infText -Encoding Ascii
-Copy-Item .\install_driver.ps1 $pkg\ -ErrorAction SilentlyContinue
+Copy-Item $installerSource $pkg
 Write-Host "Creating catalog..."
 Run "$kits\bin\$ver\x86\inf2cat.exe" @("/driver:$pkg","/os:10_X64")
 
@@ -71,12 +74,12 @@ if (-not $cert) {
     $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=VirtualBthTest' -CertStoreLocation Cert:\CurrentUser\My
 }
 Write-Host "Signing..."
-Run "$kits\bin\$ver\x64\signtool.exe" @("sign","/fd","SHA256","/sha1",$cert.Thumbprint,"$pkg\VirtualBth.cat","$pkg\VirtualBth.sys")
+Run "$kits\bin\$ver\x64\signtool.exe" @("sign","/fd","SHA256","/sha1",$cert.Thumbprint,(Join-Path $pkg 'VirtualBth.cat'),(Join-Path $pkg 'VirtualBth.sys'))
 
 # --- trust the test cert (needs admin) ---
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($isAdmin) {
-    $cer = "$pkg\vbth.cer"
+    $cer = Join-Path $pkg "vbth.cer"
     Export-Certificate -Cert $cert -FilePath $cer | Out-Null
     Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
     Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
@@ -86,5 +89,5 @@ if ($isAdmin) {
 }
 
 Write-Host "`nDone. Package in $pkg :" -ForegroundColor Green
-Get-ChildItem $pkg | Format-Table Name, Length
-Write-Host "Next: cd $pkg ; .\install_driver.ps1  (as Administrator)"
+Get-ChildItem -LiteralPath $pkg | Format-Table Name, Length
+Write-Host "Next: cd `"$pkg`" ; .\install_driver.ps1  (as Administrator)"

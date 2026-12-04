@@ -2,13 +2,12 @@
 
 ## Project boundaries
 
-- The maintained end-to-end implementation is the Windows KMDF driver (`Driver.c`) and bridge (`bridge_win.py`) connected to the rooted Huawei Android bridge (`huawei_bt_bridge.c`).
-- `pc.py` and `driver_wifi_pipe.py` implement a legacy virtual-COM framing path. `j5_bt_bridge.c` and the `linux_bt_*.c` files are independent experiments. Do not assume changes to one protocol apply to another.
-- `android.java` is currently empty. Do not treat it as an Android app entry point.
+- The maintained end-to-end implementation is the Windows KMDF driver (`driver/Driver.c`) and bridge (`pc/bridge_win.py`) connected to the rooted Huawei Android bridge (`android/huawei_bt_bridge.c`).
+- Both `android/huawei_bt_bridge.c` (H4 UART) and `android/j5_bt_bridge.c` (Qualcomm SMD) are verified against `driver/Driver.c` and `pc/bridge_win.py`. The legacy `pc.py` and `driver_wifi_pipe.py` virtual-COM sources are not present in the current checkout. The `linux/linux_bt_*.c` files are independent experiments. Do not assume changes to one protocol apply to another.
 
 ## Working conventions
 
-- Preserve packet framing and IOCTL structure compatibility across `Driver.c`, `bridge_win.py`, and `huawei_bt_bridge.c`; document protocol changes in `docs/protocol.md` and the README.
+- Preserve packet framing and IOCTL structure compatibility across `driver/Driver.c`, `pc/bridge_win.py`, and `android/huawei_bt_bridge.c`; document protocol changes in `docs/protocol.md` and `README.md`.
 - For kernel changes, inspect request ownership, queue synchronization, cancellation, buffer lengths, and device teardown paths together. Prefer explicit bounds and status handling.
 - For socket changes, account for partial reads/writes, disconnects, reconnects, and shutdown from either forwarding thread.
 - Keep the documentation factual about which paths are maintained and what has actually been built or run. Do not claim target-platform validation without evidence.

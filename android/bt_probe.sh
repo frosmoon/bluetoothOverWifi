@@ -1,4 +1,3 @@
-cat << 'EOF' > bt_probe.sh
 #!/system/bin/sh
 # Run on a rooted Android device (Termux or adb shell) to dump BT HAL details for porting.
 
@@ -38,5 +37,3 @@ for lib in $(find /vendor/lib /vendor/lib64 /system/lib /system/lib64 -maxdepth 
     echo "--- $lib ---"
     strings "$lib" | grep -E "/dev/|\.hcd|smd|wcnss|hcismd|BT_VND" | sort -u | head -n 40
 done
-EOF
-chmod +x bt_probe.sh

@@ -1,6 +1,6 @@
 # Maintained HCI bridge protocol
 
-This describes only `huawei_bt_bridge.c` ↔ `bridge_win.py` ↔ `Driver.c`. TCP carries a byte stream of concatenated H4 packets with no outer length prefix. The H4 type and each packet's own header determine its length.
+This describes only `android/huawei_bt_bridge.c` ↔ `pc/bridge_win.py` ↔ `driver/Driver.c`. TCP carries a byte stream of concatenated H4 packets with no outer length prefix. The H4 type and each packet's own header determine its length.
 
 ## H4 packets over TCP
 
@@ -14,10 +14,10 @@ Multibyte HCI fields use little-endian byte order. TCP reads may return partial 
 
 ## Driver private IOCTL payloads
 
-The Python bridge and `Driver.c` exchange a packed byte layout consisting of a 32-bit little-endian payload length, a one-byte HCI packet type, then the HCI packet bytes. The payload excludes the H4 type byte. The type is `0x01` (command), `0x02` (ACL), or `0x04` (event), depending on direction. These fields are not a network framing format; they are the driver's IOCTL input/output buffers.
+The Python bridge and `driver/Driver.c` exchange a packed byte layout consisting of a 32-bit little-endian payload length, a one-byte HCI packet type, then the HCI packet bytes. The payload excludes the H4 type byte. The type is `0x01` (command), `0x02` (ACL), or `0x04` (event), depending on direction. These fields are not a network framing format; they are the driver's IOCTL input/output buffers.
 
 The driver's BTHX read/write context uses the same `ULONG DataLen`, `UCHAR Type`, `Data[]` layout. Keep structure sizes, IOCTL codes, and buffer bounds synchronized between the driver and Python bridge.
 
 ## Legacy framing is different
 
-`pc.py` and `driver_wifi_pipe.py` wrap a complete H4 packet in a two-byte big-endian length prefix. Do not point those clients at the maintained bridge or assume their frames are compatible.
+The legacy serial/COM prototype used a two-byte big-endian length prefix around a complete H4 packet. Its source files are not present in the current checkout. Do not assume that framing is compatible with the maintained bridge.

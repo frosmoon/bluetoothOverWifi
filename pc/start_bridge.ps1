@@ -4,15 +4,18 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ProjectDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ProjectDir = $PSScriptRoot
+$RepoDir = Split-Path -Parent $ProjectDir
 $BridgePy = Join-Path $ProjectDir "bridge_win.py"
+$DriverInstaller = Join-Path $RepoDir "driver\install_driver.ps1"
+$ReadmePath = Join-Path $RepoDir "README.md"
 
 # Check for Admin
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "Elevating to Administrator..." -ForegroundColor Yellow
-    $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $MyInvocation.MyCommand.Path, "-Python", $Python)
+    $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-Python", "`"$Python`"")
     if ($PhoneAddress) { $arguments += @("-PhoneAddress", $PhoneAddress) }
     Start-Process powershell.exe -Verb RunAs -ArgumentList $arguments -WorkingDirectory $ProjectDir
     exit
@@ -49,9 +52,9 @@ if (-not (Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContin
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "   Bluetooth Over Wifi - PC Bridge" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "1. Ensure the driver is installed (run .\install_driver.ps1)"
-Write-Host "2. In Termux, install ndk-multilib and compile for 32-bit ARM (see README.md)."
-Write-Host ('3. On the rooted phone, run: su -c "service call bluetooth_manager 8; killall -9 com.android.bluetooth 2>/dev/null; sleep 1; LD_LIBRARY_PATH=/vendor/lib:/vendor/lib/hw:/system/lib:/system/lib/hw ./huawei_bt_bridge {0} 9000"' -f $ip)
+Write-Host "1. Ensure the driver is installed (run '$DriverInstaller' as Administrator)."
+Write-Host "2. In Termux, install ndk-multilib and compile for 32-bit ARM (see '$ReadmePath')."
+Write-Host "3. On the rooted phone, run: su -c \"service call bluetooth_manager 8; killall -9 com.android.bluetooth 2>/dev/null; sleep 1; LD_LIBRARY_PATH=/vendor/lib:/vendor/lib/hw:/system/lib:/system/lib/hw ./huawei_bt_bridge {0} 9000\"" -f $ip
 Write-Host "========================================"
 Write-Host "Waiting for phone connection on $ip`:9000..."
 

@@ -27,11 +27,11 @@ WAIT_OBJECT_0 = 0
 WAIT_FAILED = 0xFFFFFFFF
 INFINITE = 0xFFFFFFFF
 
-# IOCTLs from Driver.c
+# IOCTLs from driver/Driver.c
 IOCTL_VBTH_BRIDGE_READ = (0x8000 << 16) | (0x801 << 2)
 IOCTL_VBTH_BRIDGE_WRITE = (0x8000 << 16) | (0x802 << 2)
 IOCTL_VBTH_BRIDGE_ENABLE_RADIO = (0x8000 << 16) | (0x803 << 2)
-MAX_ACL_PACKET = 4096  # BTHX MaxAclTransferInSize in Driver.c, including HCI ACL header
+MAX_ACL_PACKET = 4096  # BTHX MaxAclTransferInSize in driver/Driver.c, including HCI ACL header
 MAX_HCI_ACL_FRAME = 0xFFFF + 4
 BRIDGE_READ_SIZE = 5 + MAX_HCI_ACL_FRAME
 
@@ -187,7 +187,7 @@ def open_bridge(access):
     if handle is None or handle == INVALID_HANDLE_VALUE:
         err = ctypes.get_last_error()
         if err == 2:
-            logger.error("Driver device not found. Did you install VirtualBth.inf?")
+            logger.error("Driver device not found. Did you install the package from driver/pkg?")
         elif err == 5:
             logger.error("Access denied. Run this bridge from an Administrator PowerShell.")
         raise ctypes.WinError(err)

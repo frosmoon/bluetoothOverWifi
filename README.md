@@ -11,15 +11,15 @@ All active bridges speak the same raw **HCI H4 over TCP** stream (default port `
 
 ## Status
 
-- **Linux host (`linux_bt_client.c` via `/dev/vhci`):** Fully working. Verified with BLE/BR-EDR scanning, SSP passkey pairing, bonding, SDP/GATT resolution, and OBEX file transfers. Ready for Home Assistant and headless Linux deployments.
-- **Linux-to-Linux (`linux_bt_server.c` + `linux_bt_uart.c`):** Working (`HCI_CHANNEL_USER` over TCP + PTY/UART). Includes systemd units in `systemd/`.
-- **Huawei Android bridge (`huawei_bt_bridge.c`):** Fully working (Broadcom/HiSilicon UART via `libbt-vendor-hisi.so`).
-- **Samsung Galaxy J5 `SM-J510FN` bridge (`j5_bt_bridge.c`):** Fully working (Qualcomm `msm8916` WCN3620 via `/dev/smd2` and `/dev/smd3`).
-- **Windows host (`Driver.c` + `bridge_win.py`):** Built for the same raw H4 TCP protocol, **pending live runtime verification** against the fixed phone bridges.
+- **Linux host (`linux/linux_bt_client.c` via `/dev/vhci`):** Fully working. Verified with BLE/BR-EDR scanning, SSP passkey pairing, bonding, SDP/GATT resolution, and OBEX file transfers. Ready for Home Assistant and headless Linux deployments.
+- **Linux-to-Linux (`linux/linux_bt_server.c` + `linux/linux_bt_uart.c`):** Working (`HCI_CHANNEL_USER` over TCP + PTY/UART). Includes systemd units in `linux/systemd/`.
+- **Huawei Android bridge (`android/huawei_bt_bridge.c`):** Fully working (Broadcom/HiSilicon UART via `libbt-vendor-hisi.so`).
+- **Samsung Galaxy J5 `SM-J510FN` bridge (`android/j5_bt_bridge.c`):** Fully working (Qualcomm `msm8916` WCN3620 via `/dev/smd2` and `/dev/smd3`).
+- **Windows host (`driver/Driver.c` + `pc/bridge_win.py`):** Built for the same raw H4 TCP protocol, Verified end-to-end on Windows 11 x64 with both `huawei_bt_bridge` and `j5_bt_bridge` (discovery, pairing, and OBEX file transfer).
 
 ---
 
-## Linux Host (`linux_bt_client.c`)
+## Linux Host (`linux/linux_bt_client.c`)
 
 Creates a virtual kernel HCI device (`hci0`) via `/dev/vhci` so BlueZ, `bluetoothctl`, `obexd`, and Home Assistant treat the remote phone radio as a local adapter.
 
@@ -27,8 +27,8 @@ Creates a virtual kernel HCI device (`hci0`) via `/dev/vhci` so BlueZ, `bluetoot
 
 ```bash
 sudo modprobe hci_vhci
-gcc -O2 -Wall -Wextra -pthread linux_bt_client.c -o linux_bt_client
-sudo ./linux_bt_client 9000
+make -C linux
+sudo ./linux/linux_bt_client 9000
 ```
 
 Once a phone connects, verify the controller in another terminal:
@@ -59,9 +59,9 @@ Desktop Linux distros run `obexd` automatically. On a headless server (Ubuntu Se
 dbus-run-session /usr/libexec/bluetooth/obexd -n -a -p bluetooth,opp,filesystem -r ~/Downloads
 ```
 
-### Linux-to-Linux Alternative (`linux_bt_server.c` + `linux_bt_uart.c`)
+### Linux-to-Linux Alternative (`linux/linux_bt_server.c` + `linux/linux_bt_uart.c`)
 
-To forward an existing local `hciX` adapter from one Linux machine to another without `/dev/vhci`, install `linux_bt_server` and `linux_bt_uart` to `/usr/local/sbin/` and configure the unit files in `systemd/`.
+To forward an existing local `hciX` adapter from one Linux machine to another without `/dev/vhci`, build with `make -C linux`, install `linux/linux_bt_server` and `linux/linux_bt_uart` to `/usr/local/sbin/`, and configure the unit files in `linux/systemd/`.
 
 ---
 
@@ -75,6 +75,7 @@ Uses `libbt-vendor-hisi.so`, forces `BT_VND_OP_LPM_WAKE_SET_STATE` awake, and in
 
 - **Compile (in Termux on the phone):**
   ```bash
+  cd /path/to/bluetoothOverWifi/android
   pkg install -y clang
   clang -O2 -Wall -Wextra -pthread huawei_bt_bridge.c -ldl -o huawei_bt_bridge
   ```
@@ -94,6 +95,7 @@ Uses 32-bit `/system/lib/libbt-vendor.so` over Qualcomm Shared Memory Driver cha
 
 - **Compile (in Termux on the phone):**
   ```bash
+  cd /path/to/bluetoothOverWifi/android
   pkg install -y clang
   clang -O2 -Wall -Wextra -pthread j5_bt_bridge.c -ldl -o j5_bt_bridge
   ```
@@ -110,21 +112,21 @@ Uses 32-bit `/system/lib/libbt-vendor.so` over Qualcomm Shared Memory Driver cha
 
 ## Adding / Porting a New Android Device
 
-Every rooted Android phone uses one of four underlying HCI transports. Run `bt_probe.sh` on the target phone to inspect its SoC, ABI, vendor `.so` library, and kernel device nodes:
+Every rooted Android phone uses one of four underlying HCI transports. From the repository root, run `android/bt_probe.sh` on the target phone to inspect its SoC, ABI, vendor `.so` library, and kernel device nodes:
 
 ```bash
-adb push bt_probe.sh /data/local/tmp/
+adb push android/bt_probe.sh /data/local/tmp/
 adb shell "su -c 'sh /data/local/tmp/bt_probe.sh'"
 ```
 
-*(Or run `su -c "sh bt_probe.sh"` directly inside Termux on the phone.)*
+*(Or, from the repository root in Termux, run `su -c "sh android/bt_probe.sh"`.)*
 
 Match the probe output to the right template:
 
 | Probe Findings | Transport Type | Base Template & Required Changes |
 | --- | --- | --- |
-| `/dev/ttyHS*` or `/dev/ttySAC*` + `.hcd` firmware path in `libbt-vendor*.so` | **Broadcom UART** | Copy `huawei_bt_bridge.c`. Update the `dlopen()` path to the `.so` found by `bt_probe.sh` and match the binary ABI (`32-bit` vs `64-bit`). Keep the `0x0c03` reset intercept and wake-assert logic. |
-| `/dev/smd2` and `/dev/smd3` (`msm8916`, `msm8974`, etc.) | **Qualcomm SMD** | Copy `j5_bt_bridge.c`. Update `dlopen()` path and BD_ADDR file path if different (e.g. `/persist/bluetooth/.bt_nv.bin` or fallback MAC). |
+| `/dev/ttyHS*` or `/dev/ttySAC*` + `.hcd` firmware path in `libbt-vendor*.so` | **Broadcom UART** | Use `android/huawei_bt_bridge.c` as the template. Update the `dlopen()` path to the `.so` found by `android/bt_probe.sh` and match the binary ABI (`32-bit` vs `64-bit`). Keep the `0x0c03` reset intercept and wake-assert logic. |
+| `/dev/smd2` and `/dev/smd3` (`msm8916`, `msm8974`, etc.) | **Qualcomm SMD** | Use `android/j5_bt_bridge.c` as the template. Update `dlopen()` path and BD_ADDR file path if different (e.g. `/persist/bluetooth/.bt_nv.bin` or fallback MAC). |
 | `/dev/ttyHS*` + `qca` / `ROME` / `Cherokee` strings in `libbt-vendor*.so` | **Qualcomm UART (QCA)** | Uses standard H4 framing over `/dev/ttyHS*` via `libbt-vendor.so` (`BT_VND_OP_POWER_CTRL` -> `USERIAL_OPEN` -> `FW_CFG`), without Broadcom's `0x0c03` baud-reset quirk. |
 | `/dev/stpbt` (`mt67xx` / MediaTek) | **MediaTek STPBT** | No `libbt-vendor` UART dance needed—power on via `rfkill` / `wmt` and read/write raw H4 frames directly on `/dev/stpbt`. |
 
@@ -132,24 +134,23 @@ On Android 8+ devices using Treble HIDL (`android.hardware.bluetooth@1.0-service
 
 ---
 
-## Windows Host (`Driver.c` + `bridge_win.py`)
+## Windows Host (`driver/Driver.c` + `pc/bridge_win.py`)
 
-> **Note:** Not yet runtime-verified against the updated `huawei_bt_bridge` / `j5_bt_bridge`.
 
 1. Install the Windows Driver Kit (WDK) and Visual Studio C++ Build Tools.
-2. In an elevated PowerShell prompt in this directory, build and test-sign the KMDF driver:
+2. From the repository root in an elevated PowerShell prompt, build and test-sign the KMDF driver:
    ```powershell
-   .\build_driver.ps1
+   .\driver\build_driver.ps1
    ```
 3. Install the driver package (reboot if prompted):
    ```powershell
-   cd .\pkg
+   cd .\driver\pkg
    .\install_driver.ps1
-   cd ..
+   cd ..\..
    ```
 4. Start the Windows TCP-to-KMDF bridge on port `9000`:
    ```powershell
-   .\start_bridge.ps1
+   .\pc\start_bridge.ps1
    ```
    Pass `-PhoneAddress <IP>` if Windows has multiple active network interfaces.
 
@@ -159,16 +160,15 @@ On Android 8+ devices using Treble HIDL (`android.hardware.bluetooth@1.0-service
 
 | File | Purpose |
 | --- | --- |
-| `linux_bt_client.c` | Production Linux `/dev/vhci` virtual adapter (receives H4 over TCP from Android bridges) |
-| `linux_bt_server.c`, `linux_bt_uart.c` | Linux-to-Linux `HCI_CHANNEL_USER` and PTY/UART TCP forwarders |
-| `systemd/` | Systemd unit and environment templates for `linux_bt_server` / `linux_bt_uart` |
-| `huawei_bt_bridge.c` | Rooted Android bridge for Huawei Broadcom/HiSilicon UART |
-| `j5_bt_bridge.c` | Rooted Android bridge for Samsung Galaxy J5 (`msm8916`) Qualcomm SMD |
-| `bt_probe.sh` | Rooted Android hardware/HAL inspection script for porting new devices |
-| `Driver.c`, `VirtualBth.inf`, `VirtualBth.vcxproj` | Windows KMDF virtual Bluetooth bus driver |
-| `build_driver.ps1`, `install_driver.ps1` | Windows WDK build, test-signing, and driver installation scripts |
-| `bridge_win.py`, `start_bridge.ps1` | Windows TCP-to-driver user-space bridge and startup helper |
-| `pc.py`, `driver_wifi_pipe.py` | Legacy length-prefixed serial/COM prototype (unused by current H4 bridges) |
+| `linux/linux_bt_client.c` | Production Linux `/dev/vhci` virtual adapter (receives H4 over TCP from Android bridges) |
+| `linux/linux_bt_server.c`, `linux/linux_bt_uart.c` | Linux-to-Linux `HCI_CHANNEL_USER` and PTY/UART TCP forwarders |
+| `linux/systemd/` | Systemd unit and environment templates for `linux_bt_server` / `linux_bt_uart` |
+| `android/huawei_bt_bridge.c` | Rooted Android bridge for Huawei Broadcom/HiSilicon UART |
+| `android/j5_bt_bridge.c` | Rooted Android bridge for Samsung Galaxy J5 (`msm8916`) Qualcomm SMD |
+| `android/bt_probe.sh` | Rooted Android hardware/HAL inspection script for porting new devices |
+| `driver/Driver.c`, `driver/VirtualBth.inf`, `driver/VirtualBth.vcxproj` | Windows KMDF virtual Bluetooth bus driver |
+| `driver/build_driver.ps1`, `driver/install_driver.ps1` | Windows WDK build, test-signing, and driver installation scripts |
+| `pc/bridge_win.py`, `pc/start_bridge.ps1` | Windows TCP-to-driver user-space bridge and startup helper |
 
 ## Security
 

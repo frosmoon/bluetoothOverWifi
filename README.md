@@ -308,3 +308,8 @@ Synchronous audio (`SCO` / `0x03`) is not implemented yet.
 ## License
 
 Licensed under the **GNU General Public License v3.0** — see [`LICENSE`](LICENSE).
+
+
+
+clang -O2 -Wall -Wextra -pthread bt_bridge_core.c backend_libbt_vendor.c backend_huawei.c -ldl -o bt_bridge
+su -c './bt_bridge 9000 huawei'

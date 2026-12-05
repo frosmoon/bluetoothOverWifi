@@ -28,3 +28,6 @@ android/j5_bt_bridge
 Thumbs.db
 .vs/
 releases
+
+android/bt_bridge
+android/*.so

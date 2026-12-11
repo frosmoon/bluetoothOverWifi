@@ -1,0 +1,16 @@
+[Unit]
+Description=Bluetooth HCI user-channel TCP bridge client
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/linux-bt-server
+ExecStart=/usr/local/sbin/linux_bt_server ${REMOTE_IP} ${PORT} ${HCI_INDEX}
+Restart=on-failure
+RestartSec=2
+User=root
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,52 @@
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/02/2026,1.0.1.0
+CatalogFile = VirtualBth.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+VirtualBth.sys = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc% = VirtualBth_Device, Root\VirtualBth
+
+[VirtualBth_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+VirtualBth.sys
+
+[VirtualBth_Device.NT.Services]
+AddService = VirtualBth, %SPSVCINST_ASSOCSERVICE%, VirtualBth_Service_Inst
+
+[VirtualBth_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\VirtualBth.sys
+
+[VirtualBth_Device.NT.Wdf]
+KmdfService = VirtualBth, VirtualBth_wdfsect
+
+[VirtualBth_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "VirtualBth"
+DiskName               = "VirtualBth Installation Disk"
+DeviceDesc             = "Virtual Bluetooth HCI Bus"
+ServiceDesc            = "VirtualBth KMDF Bus Service"
